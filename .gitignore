@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.env
+venv/
+.venv/
+
+# CCS C Compiler Build Artifacts
+*.hex
+*.cof
+*.err
+*.esym
+*.lst
+*.pjt
+*.tre
+*.sta
+*.ccsexe
+*.sym
+*.dbg
+
+# IDE & Editor
+.vscode/
+.idea/
+*.swp
+*.bak
+*~
