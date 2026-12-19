@@ -45,54 +45,54 @@ void i2c_init_custom(void) {
     SSP1CON1 = 0x28;  // I2C Master Modu, SSPEN = 1
 }
 
-static void i2c_wait_idle(void) {
+static void i2c_hw_wait_idle(void) {
     unsigned int16 timeout = 1500;
     while (((SSP1STAT & 0x04) || (SSP1CON2 & 0x1F)) && timeout > 0) {
         timeout--;
     }
 }
 
-static void i2c_start(void) {
+static void i2c_hw_start(void) {
     unsigned int16 timeout = 1500;
-    i2c_wait_idle();
+    i2c_hw_wait_idle();
     SEN = 1;
     while (SEN && timeout > 0) timeout--;
 }
 
-static void i2c_stop(void) {
+static void i2c_hw_stop(void) {
     unsigned int16 timeout = 1500;
-    i2c_wait_idle();
+    i2c_hw_wait_idle();
     PEN = 1;
     while (PEN && timeout > 0) timeout--;
 }
 
-static void i2c_write(unsigned int8 data) {
+static void i2c_hw_write(unsigned int8 data) {
     unsigned int16 timeout = 1500;
-    i2c_wait_idle();
+    i2c_hw_wait_idle();
     SSP1BUF = data;
     while (SSP1_BF && timeout > 0) timeout--;
-    i2c_wait_idle();
+    i2c_hw_wait_idle();
 }
 
 // ==========================================
 // SSD1309 KOMUT VE KONUMLANDIRMA
 // ==========================================
 static void oled_cmd(unsigned int8 c) {
-    i2c_start();
-    i2c_write(SSD1309_I2C_ADDR);
-    i2c_write(0x00); // Control byte: Command
-    i2c_write(c);
-    i2c_stop();
+    i2c_hw_start();
+    i2c_hw_write(SSD1309_I2C_ADDR);
+    i2c_hw_write(0x00); // Control byte: Command
+    i2c_hw_write(c);
+    i2c_hw_stop();
 }
 
 static void oled_set_pos(unsigned int8 page, unsigned int8 col) {
-    i2c_start();
-    i2c_write(SSD1309_I2C_ADDR);
-    i2c_write(0x00);
-    i2c_write(0xB0 | (page & 0x07));
-    i2c_write(0x00 | (col & 0x0F));
-    i2c_write(0x10 | ((col >> 4) & 0x0F));
-    i2c_stop();
+    i2c_hw_start();
+    i2c_hw_write(SSD1309_I2C_ADDR);
+    i2c_hw_write(0x00);
+    i2c_hw_write(0xB0 | (page & 0x07));
+    i2c_hw_write(0x00 | (col & 0x0F));
+    i2c_hw_write(0x10 | ((col >> 4) & 0x0F));
+    i2c_hw_stop();
 }
 
 static unsigned int8 decode_baudot_for_display(unsigned int8 code5) {
@@ -233,7 +233,7 @@ static void oled_draw_cell(unsigned int8 row, unsigned int8 page) {
     unsigned int8 k;
     unsigned int8 col_start   = row * 8;
     unsigned int8 add_divider = (page == 3) ? 0x80 : 0x00; // X=31 dikey orta çizgi
-    unsigned int8 shift_right = (page == 4) ? 1 : 0;       // Çizgiden 1px boşluk
+    unsigned int8 shift_px    = (page == 4) ? 1 : 0;       // Çizgiden 1px boşluk
 
     if (page < 4) {
         ch = get_left_panel_char(row, page);
@@ -245,16 +245,16 @@ static void oled_draw_cell(unsigned int8 row, unsigned int8 page) {
     idx = ch - 32;
 
     oled_set_pos(page, col_start);
-    i2c_start();
-    i2c_write(SSD1309_I2C_ADDR);
-    i2c_write(0x40); // Control byte: Data
+    i2c_hw_start();
+    i2c_hw_write(SSD1309_I2C_ADDR);
+    i2c_hw_write(0x40); // Control byte: Data
     for (k = 0; k < 7; k++) {
         unsigned int8 pix = font5x7[idx][k];
-        if (shift_right) pix <<= 1;
-        i2c_write(pix | add_divider);
+        if (shift_px) pix <<= 1;
+        i2c_hw_write(pix | add_divider);
     }
-    i2c_write(0x00 | add_divider);
-    i2c_stop();
+    i2c_hw_write(0x00 | add_divider);
+    i2c_hw_stop();
 }
 
 // Non-blocking artımlı yenileme: her çağrıda tek hücre (~0.28 ms)

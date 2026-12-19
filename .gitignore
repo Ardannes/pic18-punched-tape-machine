@@ -19,6 +19,9 @@ venv/
 *.sym
 *.dbg
 
+# Licensed CCS Device Headers (do not redistribute)
+firmware/18F46K22.h
+
 # IDE & Editor
 .vscode/
 .idea/

@@ -41,7 +41,7 @@ Sistem, CCS C yerleşik kütüphaneleri yerine doğrudan `#byte` ve `#bit` direk
 - **Güvenilirlik & Güç Yönetimi:**
   - **Timer0:** 1 ms gerçek zamanlı sistem tiki (`system_tick`)
   - **Watchdog Timer (WDT) & Sleep Modu:** 10 sn boşta kalındığında OLED ve MCU uykuya geçer; UART RX (`WUE`) ile otomatik uyanır
-  - **HLVD Güç Kesintisi Koruması:** ~4.5V eşiğinde solenoid/motor kesilir ve EEPROM işaretçileri son anda yedeklenir
+  - **HLVD Güç Kesintisi Koruması:** ~4.1V (`0x1C` / `LVD_41`) eşiğinde solenoid/motor kesilir ve EEPROM işaretçileri son anda yedeklenir
 
 ---
 
@@ -55,7 +55,7 @@ Sistem, CCS C yerleşik kütüphaneleri yerine doğrudan `#byte` ve `#bit` direk
 │   ├── config.h          # Donanım ayar makroları, sabitler, enum'lar ve global prototipler
 │   ├── font5x7.h         # ROM 5x7 dikey (portrait) font ve ITA2 Baudot ASCII tabloları
 │   ├── uart.h / uart.c   # EUSART1 (9600 baud), ring buffer, XON/XOFF ve #INT_RDA kesmesi
-│   ├── eeprom_hlvd.h/.c  # EEPROM okuma/yazma, SYNC kurtarma ve #INT_LOWVOLT HLVD kesmesi
+│   ├── eeprom_hlvd.h/.c  # EEPROM okuma/yazma, SYNC kurtarma ve #INT_HLVD kesmesi
 │   ├── oled_ssd1309.h/.c # Donanımsal MSSP1 I2C ve non-blocking dikey SSD1309 OLED sürücüsü
 │   └── tape_mech.h/.c    # Step motor rampası, 9 solenoid, IR okuma, ters sarma ve durum makineleri
 ├── pc_to_tape.py         # PC kontrol aracı (Zımbalama, canlı IR okuma, ters sarma, durdurma)

@@ -6,7 +6,7 @@ Bu belge, **PIC18F46K22 Punched Tape Machine** projesinin güncel donanım (9 so
 
 ### 1.1. 9 Solenoidin Eşzamanlı Akım Çekimi, Brown-out ve HLVD Yanlış Tetiklemesi
 - **Sorun:** 8 veri solenoidi (`PORTD`) ve 9. indeks solenoidinin (`RE0`) aynı anda enerjilenmesi yüksek bir anlık kalkış akımı (Inrush Current) oluşturur.
-- **Risk:** HLVD kesmesi ~4.5V seviyesine ayarlıdır. Solenoid vuruşu sırasında PIC'in 5V beslemesi 4.5V'un altına çökerse `#INT_LOWVOLT` tetiklenir ve sistem elektrik kesildi sanarak kendini kilitleyebilir.
+- **Risk:** HLVD kesmesi ~4.1V (`HLVDCON = 0x1C`, `LVD_41`) seviyesine ayarlıdır. Solenoid vuruşu sırasında PIC'in 5V beslemesi 4.1V'un altına çökerse `#INT_HLVD` tetiklenir ve sistem elektrik kesildi sanarak kendini kilitleyebilir.
 - **Çözüm:** PIC + OLED + IR mantık beslemesi (5V/3.3V) ile solenoid/step motor güç hattı ayrı regülatör/kaynak ve optokuplör/MOSFET sürücüleriyle izole edilmeli, solenoid hattında yüksek kapasiteli bulk kondansatör ve her bobinde ters yönlü flyback diyot (örn. 1N5819 / UF4007) kullanılmalıdır.
 
 ### 1.2. Solenoid Bobin Yanması (Thermal Runaway)

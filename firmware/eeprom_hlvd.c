@@ -89,8 +89,8 @@ void load_state_and_sync(void) {
 }
 
 void hlvd_init(void) {
-    // ~4.5V düşük voltaj tetikleme seviyesi
-    HLVDCON = 0x1E;
+    // ~4.1V düşük voltaj tetikleme seviyesi (18F46K22.h: LVD_41 = 0x1C)
+    HLVDCON = 0x1C;
     HLVDEN  = 1;
     while (!IRVST) clear_wdt_custom();
     HLVDIF  = 0;
@@ -99,7 +99,7 @@ void hlvd_init(void) {
 // ==========================================
 // YÜKSEK/DÜŞÜK VOLTAJ KESMESİ (HLVD ISR)
 // ==========================================
-#INT_LOWVOLT
+#INT_HLVD
 void hlvd_isr(void) {
     HLVDIF    = 0;
     LATD      = 0x00;               // 8 veri solenoidini anında kes
