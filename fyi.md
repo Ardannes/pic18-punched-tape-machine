@@ -1,49 +1,31 @@
-# Proje İnceleme ve Risk Analizi Raporu (FYI)
+# Basılı PCB Uyarlama ve Mühendislik Risk Analizi Raporu (FYI)
 
-Bu belge, **PIC18F46K22 Punched Tape Machine** projesinin güncel donanım (9 solenoid, 8+1 IR fototransistör, SSD1309 I2C OLED, UART kontrol) ve yazılım mimarisindeki potansiyel riskleri, fiziksel aksaklıkları ve önlemleri listelemektedir.
 
-## 1. Fiziksel ve Donanımsal Riskler
+## 1. Giderilen Kritik Uyumsuzluklar ve Yazılım Riskleri
 
-### 1.1. 9 Solenoidin Eşzamanlı Akım Çekimi, Brown-out ve HLVD Yanlış Tetiklemesi
-- **Sorun:** 8 veri solenoidi (`PORTD`) ve 9. indeks solenoidinin (`RE0`) aynı anda enerjilenmesi yüksek bir anlık kalkış akımı (Inrush Current) oluşturur.
-- **Risk:** HLVD kesmesi ~4.1V (`HLVDCON = 0x1C`, `LVD_41`) seviyesine ayarlıdır. Solenoid vuruşu sırasında PIC'in 5V beslemesi 4.1V'un altına çökerse `#INT_HLVD` tetiklenir ve sistem elektrik kesildi sanarak kendini kilitleyebilir.
-- **Çözüm:** PIC + OLED + IR mantık beslemesi (5V/3.3V) ile solenoid/step motor güç hattı ayrı regülatör/kaynak ve optokuplör/MOSFET sürücüleriyle izole edilmeli, solenoid hattında yüksek kapasiteli bulk kondansatör ve her bobinde ters yönlü flyback diyot (örn. 1N5819 / UF4007) kullanılmalıdır.
+1. **9 Solenoidin Eşzamanlı Akım Çekimi (9A -> <= 1A) — ✅ GİDERİLDİ**
+   - 9 bobinin aynı anda enerjilenmesi yerine her satırda yalnızca delinmesi gereken bitler **birer birer** (`45 ms` darbe + `25 ms` yerleşme) ateşlenir.
+   - Solenoid darbe kesimi ana döngüden bağımsız olarak **Timer2 1.000 ms ISR** içinde yapılır; EEPROM yazımı veya I2C iletişimi darbeyi uzatamaz.
+2. **HLVD Yanlış Tetiklemesi ve Sonsuz Kilitlenme (`while(1)`) — ✅ GİDERİLDİ**
+   - Eşik `4.1V` (`0x1C` — USB beslemede yanlış tetiklenebiliyordu) yerine `~3.6V` (`0x1A`) seviyesine çekildi.
+   - `hlvd_isr` içindeki `save_pointers()` ve sonsuz `while(1)` döngüsü kaldırıldı; bobinler `<1.5 µs` içinde kesilip EEPROM kaydı ana döngüde yapılır, voltaj toparlanırsa sistem kilitlenmeden devam eder.
+3. **CCS Kesme Re-Entrancy (`Warning 216`) ve 5 ms Kesme Kaybı — ✅ GİDERİLDİ**
+   - Kesmeler içinden `uart_send()`, `uart_buffer_count()` ve `eeprom_write_custom()` çağrıları tamamen kaldırıldı; artık 4–5 ms süren EEPROM yazımları sırasında `GIE` açık kalır, step motor ve UART bayt kaçırmaz.
+4. **Optik Sensör Pini (`RE2` -> `RE1/AN6`) ve Polarite (`LOW = Delik`) — ✅ GİDERİLDİ**
+   - Basılı PCB'deki 10k pull-up + fototransistör devresine uygun olarak `IR_ACTIVE_HIGH = 0` yapıldı ve 9. indeks kanalı Pin 9 (`RE1/AN6`) üzerinden 10-bit ADC + Schmitt histerezis (`450 ± 35`) ile okunur.
+5. **UART Gürültüsü / Uyanma Darbesiyle Kazara Zımbalama — ✅ GİDERİLDİ**
+   - `FERR1` framing hatası filtresi, `GIE=0` kontrollü uykudan uyanma temizliği ve `'p'` (`CMD_PUNCH`) silahlanma kilidi eklendi.
 
-### 1.2. Solenoid Bobin Yanması (Thermal Runaway)
-- **Sorun:** `punch_substate == 1` adımında 9 solenoid 40 ms boyunca enerjilenir. Donanımsal bir kilitlenmede WDT reset atana kadar (~4 saniye, `WDT1024`) bobinler enerjili kalabilir.
-- **Risk:** Zımba solenoidleri sürekli çalışma (%100 duty cycle) için tasarlanmadığından ısınabilir.
-- **Çözüm:** Sürücü katmanında donanımsal tek-darbe (monostable) zaman sınırı veya seri sigorta/PTC koruması eklenmelidir.
+## 2. Basılı PCB Üzerinde Dikkat Edilmesi Gereken Fiziksel Riskler
 
-### 1.3. IR Fototransistör Ortam Işığı, Hizalama ve Kenar Zamanlaması
-- **Sorun:** `PORTB` (8 veri kanalı) ve `RE2` (9. indeks kanalı) delik varken `HIGH (1)` okuyacak şekilde yapılandırıldı.
-- **Riskler:**
-  1. Ortam ışığı (özellikle gün ışığı veya akkor/halojen lambalar) IR fototransistörleri yanlış tetikleyebilir.
-  2. İndeks deliği veri deliklerinden daha küçük (standart şeritlerde ~1.17 mm vs ~1.83 mm) olduğundan, `RE2` yükselen kenarında (`0 -> 1`) veri deliklerinin tam ortalanmış olması kritiktir; mekanik sensör dizisi eğri monte edilirse bir kanal geç/erken okunabilir.
-  3. Fototransistör çıkışının analog ara bölgede (belirsiz voltajda) kalması `PORTB` CMOS girişlerinde titremeye (chatter) yol açabilir.
-- **Çözüm:** 940 nm koyu optik filtreli IR fototransistör + ışık tüneli (shroud) ve mümkünse Schmitt Trigger tampon (örn. 74HC14) kullanılması, `RE2` indeks kanalının veri deliklerinin merkezine hizalanması önerilir.
-
-### 1.4. SSD1309 I2C Hattı Gerilim Seviyesi ve EMI Gürültüsü
-- **Sorun:** PIC18F46K22 genellikle 5V ile çalışırken birçok SSD1309 OLED modülü **3.3V lojik** gerektirir. Ayrıca solenoid anahtarlama gürültüsü I2C (`RC3/RC4`) hattını bozabilir.
-- **Risk:** 5V doğrudan 3.3V SSD1309'a bağlanırsa ekran zarar görebilir; EMI nedeniyle I2C veri yolu kilitlenebilir.
-- **Çözüm:** OLED modülünde dahili seviye dönüştürücü yoksa `RC3`/`RC4` hattına çift yönlü I2C level shifter (BSS138 tabanlı) ve 4.7 kΩ pull-up dirençleri eklenmelidir. Yazılım tarafında I2C bekleme döngülerine timeout eklendiği için ekran kopması/gürültüsü MCU'yu kilitlemez; uzun kablo durumunda `SSP1ADD = 39` (100 kHz) tercih edilebilir.
-
-### 1.5. Zımbalama Sırasında Kapalı Çevrim (Encoder) Doğrulaması
-- **Sorun:** Okuma ve ters sarma modlarında `RE2` indeks sensörü üzerinden şerit hareketi ve şerit sonu (`no_index_steps >= 200`) izlenmektedir; ancak zımbalama kafası ile okuma kafası fiziksel olarak farklı pozisyondaysa zımbalama esnasında mekanik sıkışma anında algılanamayabilir.
-- **Çözüm:** Şerit sıkışmasına karşı zımbalama modunda da `RE2`'den her karakter adımında yeni bir indeks deliği geçişi beklenip zaman aşımında otomatik durdurma (`STATE_IDLE`) eklenebilir.
-
----
-
-## 2. Yazılımsal Notlar ve İyileştirme Durumu
-
-### 2.1. Sonsuz Geri Sarma (Infinite Rollback) Bug'ı — ✅ GİDERİLDİ
-- `process_punch()` ve `load_state_and_sync()` içindeki geriye dönük SYNC (`Bit 6`) taramasına maksimum `32` bayt sınırı eklendi; bozuk EEPROM durumunda sistem artık sonsuz döngüye girmez.
-
-### 2.2. Kısmi Son Blok ACK Bekleme Kilidi — ✅ GİDERİLDİ
-- [pc_to_tape.py](file:///home/ardannes/Dev/pic18-punched-tape-machine/pc_to_tape.py) artık son bloğu `0x00` (NULL) ile 32 bayta tamamlayarak gönderiyor; böylece PIC son blokta da kesinlikle `'A'` (ACK) döndürüyor.
-
-### 2.3. EEPROM Yazma Süresi Darboğazı (5 ms Write Latency)
-- **Durum:** PIC18 donanımında tek bayt EEPROM yazımı ~5 ms sürer (`while(WR)`). Zımbalama ve step motor rampa gecikmeleri 12–40 ms aralığında olduğu için çoğu durumda tolere edilse de, yüksek hızlı okuma/zımbalama geçişlerinde `process_ram_to_eeprom()` motor adım anına denk gelirse hafif ritim sapması (jitter) yaratabilir.
-- **Öneri:** `process_ram_to_eeprom()` yalnızca motor hareket etmiyorken (`punch_substate == 0` veya `STATE_IDLE`) çalıştırılarak adım zamanlaması tamamen pürüzsüz hale getirilebilir.
-
-### 2.4. XON/XOFF ve Blok ACK Etkileşimi
-- 32 baytlık blok onay mekanizması 128 baytlık RAM tamponunun normal şartlarda dolmasını önlediği için XON/XOFF ikincil emniyet katmanı olarak çalışır; yine de seri port gürültüsü altında hem `XOFF` hem `'E'` çakışmalarına karşı Python tarafında blok tekrar gönderimi öncesi tampon temizliği yapılması faydalıdır.
+1. **`RB6 / RB7` Pin Paylaşımı (Optik Kanal 6–7 vs Arduino LVP `PGC / PGD`):**
+   - PCB üzerinde Pin 39 (`RB6`) ve Pin 40 (`RB7`) hem 7. ve 8. veri fototransistörlerine hem de ICSP programlama hattına bağlıdır.
+   - **Risk:** Arduino üzerinden LVP ile kod yüklenirken optik okuyucu yarığı açıksa ve IR LED'ler yanıyorsa, fototransistörler `RB6/RB7` hattını GND'ye çekerek ICSP sinyallerini bozabilir; tersine programlama bittikten sonra Arduino takılı kalırsa `PGC/PGD` pinleri yüksek empedans (`INPUT`) modunda kalmalıdır (`loader.ino` bunu sağlar).
+   - **Önlem:** Kod yüklerken optik yarığa şerit/kağıt kapatmak (ışığı kesmek) LVP yükleme hatalarını önler.
+2. **`Bit 5` (Processed) Kanalının Her Satırda Delinmesi (`RD5` Termal Yükü):**
+   - 5/3 protokol çerçevesi gereği zımbalanan her satırda `RD5` (`Bit 5 = 1`) ve `RE0` (9. indeks) solenoidleri her karakterde çalışır (32 baytlık blok sonundaki `0x00` dolgu baytları dahil).
+   - **Önlem:** Birer birer sürüş ve satır başı ~1.1 sn step motor ilerleme süresi sayesinde `RD5` ve `RE0` görev döngüsü (duty cycle) **<%4** seviyesindedir; yine de çok uzun (yüzlerce baytlık) kesintisiz baskılarda bobin sıcaklığı kontrol edilmelidir.
+3. **Ortak GND ve Flyback Gürültüsü:**
+   - 12V solenoid kaynağı, 5V lojik besleme ve USB-TTL dönüştürücü GND hatları yıldız (star) noktasında sağlam birleştirilmeli; her solenoid bobininde ters paralel flyback diyotu bulunmalıdır.
+4. **Zımba Kafası – Optik Okuma Kafası Fiziksel Mesafe Farkı:**
+   - Zımbalama açık çevrim (`341` yarım-adım = `2.54 mm`) çalışır. Dişli/makara çapı toleransı nedeniyle 30–40 satır sonunda delik adımı kayarsa `config.h` içindeki `STEPS_PER_PITCH` (`341`) değeri `±1..3` adım kalibre edilmelidir.
