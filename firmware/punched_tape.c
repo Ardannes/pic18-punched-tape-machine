@@ -4,7 +4,7 @@
 // ============================================================================
 // KONFIGURASYON SIGORTALARI (Basili PCB & Arduino 5V LVP Programlayici Uyumlu)
 // ============================================================================
-#fuses INTRC_IO, PLLEN, WDT, WDT512, PUT, BROWNOUT, BORV29, MCLR
+#fuses INTRC_IO, PLLEN, WDT_SW, WDT512, PUT, BROWNOUT, BORV29, MCLR
 #fuses NOIESO, NOFCMEN, STVREN, NOPBADEN, HFOFST, NOXINST, LVP
 #use delay(internal = 64MHz)
 
@@ -29,10 +29,12 @@ volatile unsigned int32 g_last_rx_tick   = 0;
 volatile unsigned int16 g_sol_fire_ms    = 0;
 volatile int1           g_power_fail_evt = 0;
 volatile int1           g_binary_mode    = 0;
+volatile int1           g_warm_reset     = 0;
 
-unsigned int16 stat_blocks = 0;
-unsigned int16 stat_bytes  = 0;
-unsigned int16 stat_errors = 0;
+unsigned int16 stat_blocks      = 0;
+unsigned int16 stat_bytes       = 0;
+unsigned int16 stat_errors      = 0;
+unsigned int8  g_tape_head_figs = 0;
 
 static unsigned int32          idle_timer   = 0;
 static volatile unsigned int16 g_uptime_sec = 0;
@@ -44,10 +46,10 @@ static const unsigned int8 STEP_HALF_TABLE[8] = {
     0x01, 0x03, 0x02, 0x06, 0x04, 0x0C, 0x08, 0x09
 };
 
-static volatile unsigned int16 g_step_remaining = 0;
+volatile unsigned int16 g_step_remaining = 0;
 static volatile unsigned int16 g_step_odometer  = 0;
 static volatile signed int8    g_step_dir       = 1;
-static volatile unsigned int8  g_step_phase     = 0;
+volatile unsigned int8         g_step_phase     = 0;
 static volatile unsigned int8  g_step_target_ms = DEF_STEP_MS;
 static volatile unsigned int8  g_step_cur_ms    = DEF_STEP_MS;
 static volatile unsigned int8  g_step_tick_cnt  = 0;
@@ -131,33 +133,6 @@ void stepper_start_steps(unsigned int16 steps, signed int8 dir) {
     TMR2IE = 1;
 }
 
-void stepper_resume_steps(unsigned int16 rem_steps, signed int8 dir, unsigned int8 start_phase) {
-    signed int8 real_dir = g_cfg.dir_invert ? -dir : dir;
-    TMR2IE = 0;
-    if (rem_steps == 0) {
-        g_step_remaining = 0;
-        stepper_apply_mask(0x00);
-    } else {
-        g_step_phase     = start_phase & 0x07;
-        g_step_dir       = real_dir;
-        g_step_target_ms = g_cfg.step_ms;
-        g_step_cur_ms    = g_cfg.step_ms + 4;
-        g_step_tick_cnt  = 0;
-        g_step_ramp_div  = 0;
-        g_step_remaining = rem_steps;
-        stepper_apply_mask(STEP_HALF_TABLE[g_step_phase]);
-    }
-    TMR2IE = 1;
-}
-
-unsigned int8 stepper_get_phase(void) {
-    unsigned int8 ph;
-    TMR2IE = 0;
-    ph     = g_step_phase;
-    TMR2IE = 1;
-    return ph;
-}
-
 void stepper_keep_moving(signed int8 dir) {
     signed int8 real_dir = g_cfg.dir_invert ? -dir : dir;
     TMR2IE = 0;
@@ -180,6 +155,16 @@ unsigned int16 stepper_get_remaining(void) {
     rem    = g_step_remaining;
     TMR2IE = 1;
     return rem;
+}
+
+unsigned int8 stepper_get_phase(void) {
+    return g_step_phase & 0x07;
+}
+
+void stepper_set_phase(unsigned int8 phase) {
+    TMR2IE       = 0;
+    g_step_phase = phase & 0x07;
+    TMR2IE       = 1;
 }
 
 unsigned int16 stepper_get_odometer(void) {
@@ -373,19 +358,21 @@ static void process_adc_sensor(void) {
 }
 
 // ============================================================================
-// GUVENLI DUSUK GUC UYKU MODU (UART RX Dusen Kenarinda Temiz Uyanma)
+// GUVENLI DUSUK GUC UYKU MODU (CPU Idle + WDT_SW: Ilk UART Komutu Kaybolmaz!)
 // ============================================================================
 static void enter_sleep_mode(void) {
-    unsigned int8  dummy;
     unsigned int16 guard;
+    unsigned int32 wake_t0;
 
     solenoids_off();
     stepper_off();
     oled_sleep(1);
 
-    guard = 5000;
+    // Uykuya girmeden once bekleyen son TX karakterinin tamamen gitmesini bekle
+    guard = 15000;
     while (!TRMT1 && guard > 0) guard--;
 
+    // Tum diger kesmeleri kapat; yalnizca UART RX (RC1IF) uyandirici olsun
     GIE    = 0;
     TMR2IE = 0;
     ADIE   = 0;
@@ -393,26 +380,34 @@ static void enter_sleep_mode(void) {
     PIN_TIMEBASE_OUT = 0;
     PIN_ISR_PROFILER = 0;
 
-    if (RC1IF) dummy = RCREG1;
-    RC1IE = 1;
-    PEIE  = 1;
-    WUE   = 1;
-
-    clear_wdt_custom();
-    sleep_mcu_custom();
-    #asm
-    nop
-    #endasm
-
-    guard = 25000;
-    while (WUE && guard > 0) guard--;
-    WUE = 0;
     if (OERR1) {
         CREN1 = 0;
         CREN1 = 1;
     }
-    if (RC1IF) dummy = RCREG1;
-    if (RC1IF) dummy = RCREG1;
+
+    // WDT_SW ile uyku sirasinda Watchdog'u yazilimsal olarak durdur (2 sn uyanma engeli)
+    clear_wdt_custom();
+    SWDTEN = 0;
+
+    // CPU Idle modu (IDLEN=1, WUE=0): CPU saati durur ama EUSART1 tam 9600 baud'da
+    // dinlemeye devam eder; uykudayken gelen ILK komutun tek bayti bile kaybolmaz!
+    WUE       = 0;
+    IDLEN_BIT = 1;
+    RC1IE     = 1;
+    PEIE      = 1;
+
+    while (!uart_has_data() && !RC1IF) {
+        sleep_mcu_custom();
+        #asm
+        nop
+        #endasm
+    }
+
+    IDLEN_BIT = 0;
+
+    // Watchdog ve kesmeleri hemen geri ac (GIE=1 oldugunda rx_isr ilk bayti RCREG1'den alir)
+    clear_wdt_custom();
+    SWDTEN = 1;
 
     ADIF   = 0;
     ADIE   = 1;
@@ -423,6 +418,14 @@ static void enter_sleep_mode(void) {
     GIE    = 1;
 
     oled_sleep(0);
+
+    // Uyandiran komutun geri kalan baytlari geliyorsa (or. "STATUS\r\n") 4 ms sessizlik bekle
+    wake_t0 = sys_millis();
+    while (((sys_millis() - uart_last_rx_millis()) < 4) &&
+           ((sys_millis() - wake_t0) < 25)) {
+        clear_wdt_custom();
+    }
+
     current_state = STATE_IDLE;
     idle_timer    = sys_millis();
     oled_mark_dirty(OLED_DIRTY_ALL);
@@ -442,6 +445,18 @@ static int1 system_init(void) {
 
     OSCCON    = 0x70;
     PLLEN_BIT = 1;
+    clear_wdt_custom();
+    SWDTEN    = 1; // Calisma modunda donanimsal 2.048 sn Watchdog aktif
+
+    // Harici MCLR / WDT sicak reset mi (POR=1, BOR=1 -> VDD kesilmedi, SRAM saglam),
+    // yoksa soguk enerji acilisi mi (POR=0 veya BOR=0) tespit et ve bayraklari kur.
+    if (POR_BIT && BOR_BIT) {
+        g_warm_reset = 1;
+    } else {
+        g_warm_reset = 0;
+    }
+    POR_BIT = 1;
+    BOR_BIT = 1;
 
     LATA = 0x00; LATB = 0x00; LATC = 0x00; LATD = 0x00; LATE = 0x00;
 
@@ -511,13 +526,17 @@ static int1 system_init(void) {
 // ============================================================================
 void main(void) {
     int1 cfg_ok;
+    int1 recovered;
     int1 btn_evt;
 
-    cfg_ok = system_init();
-    load_state_and_sync();
-    oled_restore_history_from_eeprom();
+    cfg_ok    = system_init();
+    recovered = load_state_and_sync();
+    oled_set_figs_mode(g_tape_head_figs);
+    oled_mark_dirty(OLED_DIRTY_ALL);
     cli_print_boot_banner(cfg_ok);
-    tape_restore_and_report_resume();
+    if (recovered) {
+        tape_restore_recovered_job(1);
+    }
     idle_timer = sys_millis();
 
     while (TRUE) {
@@ -563,6 +582,9 @@ void main(void) {
             save_pointers();
         } else if (current_state == STATE_IDLE && !cli_is_streaming_csv() && (g_cfg.sleep_sec > 0)) {
             if ((sys_millis() - idle_timer) >= ((unsigned int32)g_cfg.sleep_sec * 1000UL)) {
+                if (!g_binary_mode) {
+                    uart_puts("[SLEEP] Hareketsizlik uyku modu (UART komutu gelince uyanir)...\r\n");
+                }
                 current_state = STATE_SLEEP;
                 save_pointers();
             }
@@ -595,6 +617,7 @@ void main(void) {
                 enter_sleep_mode();
                 break;
 
+            case STATE_PAUSED:
             case STATE_IDLE:
                 break;
 

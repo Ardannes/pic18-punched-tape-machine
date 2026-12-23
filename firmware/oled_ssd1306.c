@@ -1,7 +1,6 @@
 #include "registers.h"
 #include "config.h"
 #include "uart.h"
-#include "eeprom_hlvd.h"
 #include "font5x7.h"
 #include "oled_ssd1306.h"
 
@@ -24,20 +23,21 @@ static unsigned int8  oled_scan_page    = 0;
 static unsigned int8  oled_scan_idx     = 0;
 static unsigned int32 oled_last_tick    = 0;
 
-static const unsigned int8 state_labels[7][4] = {
+static const unsigned int8 state_labels[8][4] = {
     {'I','D','L','E'},
     {'P','N','C','H'},
     {'R','E','A','D'},
     {'R','W','N','D'},
     {'S','L','P',' '},
     {'M','O','V','E'},
-    {'T','E','S','T'}
+    {'T','E','S','T'},
+    {'P','A','U','S'}
 };
 
 void i2c_init_custom(void) {
     TRISC   |= 0x18;
     SSP1STAT = 0x80;
-    SSP1ADD  = 159;
+    SSP1ADD  = 159;     // 100.0 kHz @ 64 MHz
     SSP1CON2 = 0x00;
     SSP1CON1 = 0x28;
     SSP1IF   = 0;
@@ -109,7 +109,7 @@ static int1 oled_set_pos(unsigned int8 page, unsigned int8 col) {
     return 1;
 }
 
-static unsigned int8 oled_decode_baudot(unsigned int8 code5) {
+unsigned int8 oled_decode_baudot(unsigned int8 code5) {
     code5 &= 0x1F;
     if (code5 == 0) {
         return '_';
@@ -142,6 +142,10 @@ static void reset_tape_buffers(void) {
     has_pushed_any    = 0;
 }
 
+void oled_set_figs_mode(unsigned int8 figs_mode) {
+    display_figs_mode = figs_mode ? 1 : 0;
+}
+
 void oled_apply_flip(int1 flip_180) {
     if (!g_oled_online) return;
     if (flip_180) {
@@ -159,6 +163,7 @@ int1 oled_init(void) {
     unsigned int8 col;
 
     reset_tape_buffers();
+    display_figs_mode = g_tape_head_figs ? 1 : 0;
     i2c_init_custom();
 
     if (!oled_cmd(0xAE))         { g_oled_online = 0; return 0; }
@@ -167,7 +172,7 @@ int1 oled_init(void) {
     if (!oled_cmd2(0xD3, 0x00))  { g_oled_online = 0; return 0; }
     if (!oled_cmd(0x40))         { g_oled_online = 0; return 0; }
     if (!oled_cmd2(0x20, 0x02))  { g_oled_online = 0; return 0; }
-    if (!oled_cmd2(0x8D, 0x14))  { g_oled_online = 0; return 0; }
+    if (!oled_cmd2(0x8D, 0x14))  { g_oled_online = 0; return 0; } // SSD1306 Charge-Pump ON
     if (g_cfg.oled_flip_180) {
         if (!oled_cmd(0xA0) || !oled_cmd(0xC0)) { g_oled_online = 0; return 0; }
     } else {
@@ -217,7 +222,7 @@ void oled_mark_dirty(unsigned int8 mask) {
     oled_dirty |= mask;
 }
 
-static void oled_shift_in_internal(unsigned int8 raw_byte, unsigned int8 disp_char) {
+void oled_push_raw_byte(unsigned int8 raw_byte, unsigned int8 disp_char) {
     unsigned int8 i;
     for (i = 0; i < (TAPE_COLS - 1); i++) {
         tape_log_char[i]  = tape_log_char[i + 1];
@@ -231,14 +236,8 @@ static void oled_shift_in_internal(unsigned int8 raw_byte, unsigned int8 disp_ch
     last_pushed_char = disp_char;
     last_pushed_val  = raw_byte;
     has_pushed_any   = 1;
-    oled_dirty      |= OLED_DIRTY_ALL;
-}
 
-void oled_push_raw_byte(unsigned int8 raw_byte, unsigned int8 disp_char) {
-    if (g_oled_hist_cnt < TAPE_COLS) {
-        g_oled_hist_cnt++;
-    }
-    oled_shift_in_internal(raw_byte, disp_char);
+    oled_dirty |= OLED_DIRTY_ALL;
 }
 
 void oled_push_tape_byte(unsigned int8 raw_byte) {
@@ -246,61 +245,12 @@ void oled_push_tape_byte(unsigned int8 raw_byte) {
     oled_push_raw_byte(raw_byte, dec);
 }
 
-// Reset veya enerji kesintisi sonrasinda eeprom_tail oncesindeki son delinmis
-// satirlari okuyarak yatay OLED serit grafigini ve SON:'X' bilgisini aynen geri yukler!
-void oled_restore_history_from_eeprom(void) {
-    unsigned int8  saved_cnt = g_oled_hist_cnt;
-    unsigned int16 ptr;
-    unsigned int8  k;
-    unsigned int8  hist_buf[TAPE_COLS];
-    unsigned int8  valid_cnt = 0;
-
-    if (saved_cnt == 0) return;
-    if (saved_cnt > TAPE_COLS) saved_cnt = TAPE_COLS;
-
-    ptr = eeprom_tail;
-    for (k = 0; k < saved_cnt; k++) {
-        unsigned int8 b;
-        if (ptr == EEPROM_DATA_START) ptr = EEPROM_DATA_END;
-        else                          ptr--;
-        b = eeprom_read_custom(ptr);
-        if (!(b & 0x20)) {
-            break;
-        }
-        hist_buf[valid_cnt++] = b;
-    }
-
-    // Yalnizca gercekten delinmis daha eski satirlar varsa LTRS/FIGS shift modunu yakala
-    if (stat_bytes > valid_cnt) {
-        unsigned int16 older = stat_bytes - valid_cnt;
-        if (older > 16) older = 16;
-        for (k = 0; k < (unsigned int8)older; k++) {
-            unsigned int8 b;
-            unsigned int8 c5;
-            if (ptr == EEPROM_DATA_START) ptr = EEPROM_DATA_END;
-            else                          ptr--;
-            b = eeprom_read_custom(ptr);
-            if (!(b & 0x20)) break;
-            c5 = b & 0x1F;
-            if (c5 == 27) { display_figs_mode = 1; break; }
-            if (c5 == 31) { display_figs_mode = 0; break; }
-        }
-    }
-
-    while (valid_cnt > 0) {
-        unsigned int8 b;
-        unsigned int8 dec;
-        valid_cnt--;
-        b   = hist_buf[valid_cnt];
-        dec = oled_decode_baudot(b & 0x1F);
-        oled_shift_in_internal(b, dec);
-    }
-    oled_dirty = OLED_DIRTY_ALL;
-}
-
 void oled_clear_log(void) {
     reset_tape_buffers();
-    eeprom_reset_stats();   // CLEAR komutu hem RAM hem EEPROM'daki B:, K:, E: sayaclarini sifirlar
+    stat_blocks      = 0;
+    stat_bytes       = 0;
+    stat_errors      = 0;
+    g_tape_head_figs = 0;
     if (!g_oled_online) {
         oled_init();
     }
@@ -313,7 +263,7 @@ static unsigned int8 digit_at(unsigned int16 val, unsigned int16 div) {
 
 static unsigned int8 get_top_row0_char(unsigned int8 col) {
     unsigned int8 st = (unsigned int8)current_state;
-    if (st > 6) st = 0;
+    if (st > 7) st = 0;
 
     switch (col) {
         case 0:  return 'M';

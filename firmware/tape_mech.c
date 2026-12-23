@@ -8,23 +8,22 @@
 
 #define READ_SETTLE_MS      6
 #define SOLTEST_PAUSE_MS    180
+#define STEP_EE_CKPT_DELTA  64  // Guc kablosu sokulmesine karsi her 64 yarim-adimda EEPROM yedegi
 
 // ============================================================================
-// ZIMBALAMA, ALT-ADIM CHECKPOINT, OKUMA, TERS SARMA VE TEST DEGISKENLERI
+// ZIMBALAMA, OKUMA, TERS SARMA, MANUEL HAREKET VE SOLENOID TEST DEGISKENLERI
 // ============================================================================
 static unsigned int32 punch_last_tick       = 0;
 static unsigned int8  punch_substate        = 0;
 static unsigned int8  current_punch_data    = 0;
 static unsigned int16 punch_rem_mask        = 0x0000;
 static unsigned int8  active_sol_bit        = 0;
-static unsigned int8  active_step_slot      = 0;
-static unsigned int8  last_saved_rem4       = 0;
+static unsigned int16 last_ee_step_ckpt     = 0;
 static unsigned int8  processed_block_bytes = 0;
 
 static int1           raw_punch_active      = 0;
 static int1           flush_ack_pending     = 0;
 static int1           cli_punch_active      = 0;
-static int1           ram_to_ee_dirty       = 0;
 static unsigned int16 cli_punch_total       = 0;
 static unsigned int16 cli_punch_done        = 0;
 static unsigned int8  cli_punch_figs        = 0;
@@ -43,6 +42,11 @@ static unsigned int16 rewind_done_holes     = 0;
 static int1           rewind_cli_report     = 0;
 
 static int1           move_cli_report       = 0;
+static signed int8    move_last_dir         = 1;
+
+static SystemState    paused_prev_state     = STATE_IDLE;
+static unsigned int16 paused_step_remaining = 0;
+static signed int8    paused_step_dir       = 1;
 
 static unsigned int8  soltest_ch            = 0;
 static unsigned int8  soltest_substate      = 0;
@@ -62,121 +66,21 @@ static unsigned int8 decode_ita2_stream(unsigned int8 code5, unsigned int8 *figs
     return ita2_ltrs_ascii[code5];
 }
 
-static void save_job_meta_to_eeprom(void) {
-    unsigned int8 meta = 0;
-    if (cli_punch_active) meta |= 0x01;
-    if (cli_punch_figs)   meta |= 0x02;
-    meta |= ((processed_block_bytes & 0x1F) << 2);
-
-    eeprom_write_custom(EEPROM_ADDR_JOB_META,  meta);
-    eeprom_write_custom(EEPROM_ADDR_CLI_DONE,  (unsigned int8)(cli_punch_done & 0xFF));
-    eeprom_write_custom(EEPROM_ADDR_CLI_TOTAL, (unsigned int8)(cli_punch_total & 0xFF));
+static unsigned int8 pack_job_flags(void) {
+    unsigned int8 f = 0;
+    if (cli_punch_active)  f |= 0x01;
+    if (g_binary_mode)     f |= 0x02;
+    if (flush_ack_pending) f |= 0x04;
+    return f;
 }
 
-static void start_tracked_pitch_advance(void) {
-    unsigned int8 cur_ph   = stepper_get_phase();
-    unsigned int8 pitch_m8 = (unsigned int8)(g_cfg.steps_per_pitch & 0x07);
-    unsigned int8 end_ph;
-    unsigned int8 init_rem4;
-
-    if (!g_cfg.dir_invert) {
-        end_ph = (cur_ph + pitch_m8) & 0x07;
-    } else {
-        end_ph = (cur_ph - pitch_m8) & 0x07;
-    }
-
-    active_step_slot = (unsigned int8)(stat_bytes & 0x07);
-    init_rem4        = (unsigned int8)((g_cfg.steps_per_pitch + 2) >> 2);
-    last_saved_rem4  = init_rem4;
-
-    // Step hareketi baslamadan once atomik checkpoint yaz:
-    // Reset atilirsa bu satirin solenoidleri BIR DAHA VURMAZ, yalniz kalan step tamamlanir!
-    eeprom_write_custom(EEPROM_ADDR_STEP_RING + active_step_slot, init_rem4);
-    eeprom_write_custom(EEPROM_ADDR_STEP_META, (active_step_slot << 4) | end_ph);
-    eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_STEPPING);
-
-    stepper_start_steps(g_cfg.steps_per_pitch, +1);
-}
-
-// ============================================================================
-// RESET / GUC KESINTISI SONRASI TAM KALDIGI ALT-ADIMDAN DEVAM ETME KURTARICISI
-// ============================================================================
-void tape_restore_and_report_resume(void) {
-    unsigned int8 meta;
-    unsigned int8 stage;
-
-    if (current_state != STATE_PUNCHING || eeprom_head == eeprom_tail) {
-        return;
-    }
-
-    meta                  = eeprom_read_custom(EEPROM_ADDR_JOB_META);
-    cli_punch_active      = (meta & 0x01) ? 1 : 0;
-    cli_punch_figs        = (meta & 0x02) ? 1 : 0;
-    processed_block_bytes = (meta >> 2) & 0x1F;
-    cli_punch_done        = eeprom_read_custom(EEPROM_ADDR_CLI_DONE);
-    cli_punch_total       = eeprom_read_custom(EEPROM_ADDR_CLI_TOTAL);
-
-    stage              = eeprom_read_custom(EEPROM_ADDR_ROW_STAGE);
-    current_punch_data = eeprom_read_custom(eeprom_tail);
-
-    if (stage == ROW_STAGE_STEPPING) {
-        // Bu satirin tum delikleri kesintiden once ZATEN delinmisti!
-        // Solenoidleri hic vurmadan yalnizca kalan yarim-adimi ve motor bobin fazini tamamla!
-        unsigned int8  smeta     = eeprom_read_custom(EEPROM_ADDR_STEP_META);
-        unsigned int8  end_ph    = smeta & 0x07;
-        unsigned int8  rem4;
-        unsigned int16 rem_steps;
-        unsigned int8  rem_m8;
-        unsigned int8  start_ph;
-
-        active_step_slot = (smeta >> 4) & 0x07;
-        rem4             = eeprom_read_custom(EEPROM_ADDR_STEP_RING + active_step_slot);
-        rem_steps        = ((unsigned int16)rem4) << 2;
-        if (rem_steps > g_cfg.steps_per_pitch) {
-            rem_steps = g_cfg.steps_per_pitch;
-        }
-        rem_m8 = (unsigned int8)(rem_steps & 0x07);
-        if (!g_cfg.dir_invert) {
-            start_ph = (end_ph - rem_m8) & 0x07;
-        } else {
-            start_ph = (end_ph + rem_m8) & 0x07;
-        }
-
-        last_saved_rem4 = rem4;
-        punch_rem_mask  = 0;
-        punch_substate  = 4;
-        if (rem_steps > 0) {
-            stepper_resume_steps(rem_steps, +1, start_ph);
-        }
-
-        uart_puts("[RESUME] Yarim kalan satir adimi tamamlaniyor (Kalan Adim=");
-        uart_put_u16(rem_steps);
-        uart_send('/');
-        uart_put_u16(g_cfg.steps_per_pitch);
-        uart_puts(")\r\n");
-    } else if (stage == ROW_STAGE_SOLENOIDS) {
-        // Satirin yalnizca bir kismi delinmisti; vurulmus delikleri atla, kalan bitlerden devam et!
-        unsigned int8 ml = eeprom_read_custom(EEPROM_ADDR_REM_MASK_L);
-        unsigned int8 mh = eeprom_read_custom(EEPROM_ADDR_REM_MASK_H) & 0x01;
-        punch_rem_mask   = (((unsigned int16)mh) << 8) | ml;
-
-        uart_puts("[RESUME] Yarim kalan satir delikleri tamamlaniyor (Maske=0x0");
-        uart_send(mh ? '1' : '0');
-        uart_put_hex8(ml);
-        uart_puts(")\r\n");
-
-        if (punch_rem_mask == 0) {
-            start_tracked_pitch_advance();
-            punch_substate = 4;
-        } else {
-            punch_substate = 1;
-        }
-    } else {
-        punch_substate = 0;
-        uart_puts("[RESUME] Kuyruktaki is kaldigi satirdan devam ediyor (Bekleyen=");
-        uart_put_u16(eeprom_queue_count());
-        uart_puts(")\r\n");
-    }
+static void sync_ckpt_struct(void) {
+    g_ckpt.job_flags      = pack_job_flags();
+    g_ckpt.cli_done       = cli_punch_done;
+    g_ckpt.cli_total      = cli_punch_total;
+    g_ckpt.proc_blk_bytes = processed_block_bytes;
+    g_ckpt.step_phase     = stepper_get_phase();
+    ram_ckpt_sync();
 }
 
 // ============================================================================
@@ -201,21 +105,206 @@ void stop_all_operations(int1 clear_queue) {
     punch_rem_mask    = 0;
     raw_punch_active  = 0;
     flush_ack_pending = 0;
-    ram_to_ee_dirty   = 0;
+    cli_punch_active  = 0;
     read_substate     = 0;
-    move_cli_report   = 0;
-    soltest_substate  = 0;
-    g_binary_mode     = 0;
+    move_cli_report       = 0;
+    soltest_substate      = 0;
+    paused_prev_state     = STATE_IDLE;
+    paused_step_remaining = 0;
+    g_binary_mode         = 0;
+
     if (clear_queue) {
         eeprom_tail           = eeprom_head;
         processed_block_bytes = 0;
-        cli_punch_active      = 0;
-        eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-        save_job_meta_to_eeprom();
+        g_ckpt.row_stage      = ROW_STAGE_NONE;
+        g_ckpt.rem_mask       = 0;
+        g_ckpt.step_rem       = 0;
+        g_ckpt.cli_done       = 0;
+        g_ckpt.cli_total      = 0;
+    } else if (current_state == STATE_PUNCHING) {
+        // Kuyruk temizlenmeden durdurulduysa mevcut adimi koru
+        if (g_ckpt.row_stage == ROW_STAGE_STEPPER) {
+            g_ckpt.step_rem = stepper_get_remaining();
+        }
     }
+
     current_state = STATE_IDLE;
+    sync_ckpt_struct();
     save_pointers();
     oled_mark_dirty(OLED_DIRTY_STATUS);
+}
+
+SystemState tape_get_paused_prev_state(void) {
+    return paused_prev_state;
+}
+
+int1 tape_pause_job(void) {
+    unsigned int16 rem_steps;
+
+    if (current_state == STATE_IDLE || current_state == STATE_SLEEP || current_state == STATE_PAUSED) {
+        return 0;
+    }
+
+    rem_steps             = stepper_get_remaining();
+    paused_prev_state     = current_state;
+    paused_step_remaining = 0;
+    paused_step_dir       = +1;
+
+    solenoids_off();
+    stepper_off();
+
+    if (paused_prev_state == STATE_PUNCHING) {
+        if (punch_substate == 2) {
+            // Yarim kalan solenoid darbesi RESUME'da tam sureyle yeniden vurulsun
+            punch_substate = 1;
+        } else if (punch_substate == 4) {
+            paused_step_remaining = rem_steps;
+            g_ckpt.step_rem       = rem_steps;
+            g_ckpt.step_phase     = stepper_get_phase();
+        }
+        sync_ckpt_struct();
+        save_row_progress_eeprom();
+        save_pointers();
+    } else if (paused_prev_state == STATE_MOVING) {
+        paused_step_remaining = rem_steps;
+        paused_step_dir       = move_last_dir;
+    } else if (paused_prev_state == STATE_SOLTEST) {
+        if (soltest_substate == 1) {
+            soltest_substate = 0;
+        }
+    }
+
+    current_state = STATE_PAUSED;
+    oled_mark_dirty(OLED_DIRTY_STATUS);
+    return 1;
+}
+
+int1 tape_resume_job(void) {
+    SystemState target;
+
+    if (current_state != STATE_PAUSED || paused_prev_state == STATE_IDLE) {
+        return 0;
+    }
+
+    target            = paused_prev_state;
+    paused_prev_state = STATE_IDLE;
+
+    if (target == STATE_PUNCHING) {
+        if (punch_substate == 4 && paused_step_remaining > 0) {
+            stepper_start_steps(paused_step_remaining, +1);
+        }
+        paused_step_remaining = 0;
+    } else if (target == STATE_READING) {
+        last_index_ir  = read_ir_index();
+        last_hole_odom = stepper_get_odometer();
+        if (read_substate == 1) {
+            read_settle_tick = sys_millis();
+        }
+    } else if (target == STATE_REWINDING) {
+        last_index_ir  = read_ir_index();
+        last_hole_odom = stepper_get_odometer();
+    } else if (target == STATE_MOVING) {
+        if (paused_step_remaining > 0) {
+            stepper_start_steps(paused_step_remaining, paused_step_dir);
+        }
+        paused_step_remaining = 0;
+    } else if (target == STATE_SOLTEST) {
+        if (soltest_substate == 2) {
+            soltest_tick = sys_millis();
+        }
+    }
+
+    current_state = target;
+    oled_mark_dirty(OLED_DIRTY_STATUS);
+    return 1;
+}
+
+// ============================================================================
+// RESET / GUC KESINTISI SONRASI TAM KALDIGI BOBIN VE STEP ADIMINDAN KURTARMA
+// ============================================================================
+void tape_restore_recovered_job(int1 announce_uart) {
+    unsigned int16 q_rem = eeprom_queue_count();
+
+    solenoids_off();
+    stepper_off();
+    raw_punch_active = 0;
+
+    cli_punch_active      = (g_ckpt.job_flags & 0x01) ? 1 : 0;
+    g_binary_mode         = (g_ckpt.job_flags & 0x02) ? 1 : 0;
+    flush_ack_pending     = (g_ckpt.job_flags & 0x04) ? 1 : 0;
+    cli_punch_done        = g_ckpt.cli_done;
+    cli_punch_total       = g_ckpt.cli_total;
+    processed_block_bytes = g_ckpt.proc_blk_bytes;
+
+    // Eger ne CLI ne binary bayragi kaldiysa kullaniciya ilerleme gostermek icin CLI sayacini kur
+    if (!cli_punch_active && !g_binary_mode) {
+        cli_punch_active = 1;
+        cli_punch_done   = 0;
+        cli_punch_total  = q_rem;
+    } else if (cli_punch_active && (cli_punch_done + q_rem) != cli_punch_total) {
+        cli_punch_total = cli_punch_done + q_rem;
+    }
+
+    cli_punch_figs = g_tape_head_figs ? 1 : 0;
+    oled_set_figs_mode(g_tape_head_figs);
+    stepper_set_phase(g_ckpt.step_phase);
+
+    if (g_ckpt.row_stage == ROW_STAGE_STEPPER) {
+        // Bu satirin TUM solenoid delikleri kesintiden once ZATEN delindi!
+        // Asla tekrar solenoid vurma; yalnizca kalan yarim-adim kadar kagidi ilerlet!
+        current_punch_data = eeprom_read_custom(eeprom_tail);
+        punch_rem_mask     = 0;
+        if (g_ckpt.step_rem > g_cfg.steps_per_pitch) {
+            g_ckpt.step_rem = g_cfg.steps_per_pitch;
+        }
+        last_ee_step_ckpt = g_ckpt.step_rem;
+        if (g_ckpt.step_rem > 0) {
+            stepper_start_steps(g_ckpt.step_rem, +1);
+        }
+        punch_substate = 4;
+    } else if (g_ckpt.row_stage == ROW_STAGE_SOLENOIDS) {
+        // Bu satirin bazi solenoidleri delindi; yalnizca kalan (1 olan) solenoid bitlerini vur!
+        current_punch_data = eeprom_read_custom(eeprom_tail);
+        punch_rem_mask     = g_ckpt.rem_mask & 0x01FF;
+        if (punch_rem_mask != 0) {
+            punch_substate = 1;
+        } else {
+            g_ckpt.row_stage  = ROW_STAGE_STEPPER;
+            g_ckpt.step_rem   = g_cfg.steps_per_pitch;
+            last_ee_step_ckpt = g_ckpt.step_rem;
+            save_row_progress_eeprom();
+            stepper_start_steps(g_ckpt.step_rem, +1);
+            punch_substate = 4;
+        }
+    } else {
+        // Satir henuz baslamamisti; bastan temiz basla
+        punch_rem_mask = 0;
+        punch_substate = 0;
+    }
+
+    current_state = STATE_PUNCHING;
+    oled_mark_dirty(OLED_DIRTY_ALL);
+
+    if (announce_uart && !g_binary_mode) {
+        uart_puts("[KURTARMA] Kaldigi yerden devam ediyor -> Satir ");
+        uart_put_u16(cli_punch_done + 1);
+        uart_send('/');
+        uart_put_u16(cli_punch_total);
+        uart_puts(", Asama=");
+        if (g_ckpt.row_stage == ROW_STAGE_STEPPER) {
+            uart_puts("STEP(KalanAdim=");
+            uart_put_u16(g_ckpt.step_rem);
+            uart_send(')');
+        } else if (g_ckpt.row_stage == ROW_STAGE_SOLENOIDS) {
+            uart_puts("SOLENOID(Maske=0x");
+            uart_put_hex8((unsigned int8)(punch_rem_mask >> 8));
+            uart_put_hex8((unsigned int8)(punch_rem_mask & 0xFF));
+            uart_send(')');
+        } else {
+            uart_puts("YENI_SATIR");
+        }
+        uart_crlf();
+    }
 }
 
 // ============================================================================
@@ -230,6 +319,7 @@ int1 tape_enqueue_eeprom_byte(unsigned int8 frame_byte) {
     frame_byte &= ~(1 << 5);
     eeprom_write_custom(eeprom_head, frame_byte);
     eeprom_head = next_head;
+    ram_ckpt_sync();
     return 1;
 }
 
@@ -240,14 +330,19 @@ void tape_start_cli_punch_job(unsigned int16 total_frames) {
     punch_rem_mask        = 0;
     raw_punch_active      = 0;
     flush_ack_pending     = 0;
+    g_binary_mode         = 0;
     cli_punch_active      = 1;
     cli_punch_total       = total_frames;
     cli_punch_done        = 0;
-    cli_punch_figs        = 0;
+    cli_punch_figs        = g_tape_head_figs ? 1 : 0; // Onceki PUNCH modundan (LTRS/FIGS) devam!
+    oled_set_figs_mode(g_tape_head_figs);             // OLED cozucusunu de ayni moda senkronla!
     processed_block_bytes = 0;
+
+    g_ckpt.row_stage      = ROW_STAGE_NONE;
+    g_ckpt.rem_mask       = 0;
+    g_ckpt.step_rem       = 0;
     current_state         = STATE_PUNCHING;
-    eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-    save_job_meta_to_eeprom();
+    sync_ckpt_struct();
     save_pointers();
     oled_mark_dirty(OLED_DIRTY_STATUS);
 }
@@ -288,8 +383,13 @@ void tape_start_solenoid_test(void) {
 void tape_start_manual_steps(signed int32 steps) {
     if (steps == 0) return;
     solenoids_off();
-    if (steps > 0) stepper_start_steps((unsigned int16)steps, +1);
-    else           stepper_start_steps((unsigned int16)(-steps), -1);
+    if (steps > 0) {
+        move_last_dir = +1;
+        stepper_start_steps((unsigned int16)steps, +1);
+    } else {
+        move_last_dir = -1;
+        stepper_start_steps((unsigned int16)(-steps), -1);
+    }
     move_cli_report = 1;
     current_state   = STATE_MOVING;
     oled_mark_dirty(OLED_DIRTY_STATUS);
@@ -301,6 +401,7 @@ void tape_start_read(unsigned int16 target_rows, int1 binary_raw_out) {
     read_substate    = 0;
     read_binary_out  = binary_raw_out;
     read_figs_mode   = 0;
+    oled_set_figs_mode(0);
     read_target_rows = target_rows;
     read_done_rows   = 0;
     last_index_ir    = read_ir_index();
@@ -322,7 +423,7 @@ void tape_start_rewind(unsigned int16 target_holes, int1 cli_report) {
 }
 
 // ============================================================================
-// BINARY AKIS TEK-HARF KOMUTLARI (pc_to_tape.py %100 Geriye Uyumlu + 'f' Flush)
+// BINARY AKIS TEK-HARF KOMUTLARI (pc_to_tape.py Uyumlu + 'f' Flush)
 // ============================================================================
 void process_binary_commands(void) {
     unsigned int8 cmd;
@@ -352,39 +453,49 @@ void process_binary_commands(void) {
         flush_ack_pending     = 0;
         processed_block_bytes = 0;
         g_binary_mode         = 1;
+        g_tape_head_figs      = 0;
+        oled_set_figs_mode(0);
+        g_ckpt.row_stage      = ROW_STAGE_NONE;
         current_state         = STATE_IDLE;
-        eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-        save_job_meta_to_eeprom();
+        sync_ckpt_struct();
+        save_pointers();
         oled_mark_dirty(OLED_DIRTY_STATUS);
         uart_send('P');
     } else if (cmd == CMD_FLUSH) {
         if (eeprom_head != eeprom_tail || current_state == STATE_PUNCHING) {
             flush_ack_pending = 1;
+            sync_ckpt_struct();
+            save_job_meta_eeprom();
         } else {
             if (processed_block_bytes > 0) {
                 stat_blocks++;
                 processed_block_bytes = 0;
-                save_job_meta_to_eeprom();
-                eeprom_save_stats();
             }
             g_binary_mode = 0;
+            sync_ckpt_struct();
+            save_pointers();
             uart_send('A');
         }
     } else if (cmd == CMD_CLEAR) {
         oled_clear_log();
+        save_counters_and_figs();
     }
 }
 
 void process_hw_button(int1 btn_pressed) {
     if (!btn_pressed) return;
 
-    if (current_state != STATE_IDLE) {
-        stop_all_operations(0);
-        if (!g_binary_mode) {
-            uart_puts("[BTN] Durduruldu -> IDLE\r\n");
+    if (current_state == STATE_PAUSED) {
+        if (tape_resume_job() && !g_binary_mode) {
+            uart_puts("[BTN] Is devam ediyor\r\n");
+        }
+    } else if (current_state != STATE_IDLE) {
+        if (tape_pause_job() && !g_binary_mode) {
+            uart_puts("[BTN] Duraklatildi (Devam: RESUME veya buton)\r\n");
         }
     } else {
         solenoids_off();
+        move_last_dir = +1;
         stepper_start_steps(g_cfg.steps_per_pitch, +1);
         move_cli_report = 1;
         current_state   = STATE_MOVING;
@@ -397,18 +508,19 @@ void process_ram_to_eeprom(void) {
     if (g_binary_mode && uart_has_data()) {
         unsigned int8 data = uart_pop_byte();
         if (tape_enqueue_eeprom_byte(data)) {
-            ram_to_ee_dirty = 1;
+            // Binary akista gelen son bayt ise EEPROM HEAD isaretcisini kalici guncelle
+            if (!uart_has_data()) {
+                eeprom_write_custom(EEPROM_ADDR_HEAD_L, (unsigned int8)(eeprom_head & 0xFF));
+                eeprom_write_custom(EEPROM_ADDR_HEAD_H, (unsigned int8)((eeprom_head >> 8) & 0xFF));
+                eeprom_write_custom(EEPROM_ADDR_STATE,  (unsigned int8)STATE_PUNCHING);
+                ram_ckpt_sync();
+            }
         }
-    } else if (ram_to_ee_dirty && !uart_has_data()) {
-        // Binary blok paketi EEPROM'a tamamen aktarildiginda HEAD isaretcisini kaydet
-        ram_to_ee_dirty = 0;
-        eeprom_save_head();
-        eeprom_write_custom(EEPROM_ADDR_STATE, STATE_PUNCHING);
     }
 }
 
 // ============================================================================
-// ZIMBALAMA DURUM MAKINESI (KESINTISIZ ALT-ADIM CHECKPOINT KORUMALI!)
+// ZIMBALAMA DURUM MAKINESI (ALT-BOBIN VE ALT-ADIM KESINTI KORUMALI)
 // ============================================================================
 void process_punch(void) {
     if (punch_substate == 0) {
@@ -443,12 +555,14 @@ void process_punch(void) {
                 punch_rem_mask        = 0;
                 cli_punch_active      = 0;
                 flush_ack_pending     = 0;
+                g_ckpt.row_stage      = ROW_STAGE_NONE;
+                g_ckpt.rem_mask       = 0;
+                g_ckpt.step_rem       = 0;
                 uart_clear_rx();
                 solenoids_off();
                 stepper_off();
-                eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-                save_job_meta_to_eeprom();
                 current_state = STATE_IDLE;
+                sync_ckpt_struct();
                 save_pointers();
                 oled_mark_dirty(OLED_DIRTY_STATUS);
                 return;
@@ -456,18 +570,19 @@ void process_punch(void) {
 
             punch_byte     = current_punch_data | (1 << 5);
             punch_rem_mask = ((unsigned int16)punch_byte) | 0x0100;
-
-            // Yeni satirin delik maskesini EEPROM'a kaydet (Reset guvencesi)
-            eeprom_write_custom(EEPROM_ADDR_REM_MASK_L, punch_byte);
-            eeprom_write_custom(EEPROM_ADDR_REM_MASK_H, 0x01);
-            eeprom_write_custom(EEPROM_ADDR_ROW_STAGE,  ROW_STAGE_SOLENOIDS);
-
             stepper_off();
+
+            // Yeni satirin bobin maskesini hem SRAM hem EEPROM'a isaretle
+            g_ckpt.row_stage  = ROW_STAGE_SOLENOIDS;
+            g_ckpt.rem_mask   = punch_rem_mask;
+            g_ckpt.step_rem   = g_cfg.steps_per_pitch;
+            g_ckpt.step_phase = stepper_get_phase();
+            save_row_progress_eeprom();
+
             punch_substate = 1;
         } else {
             solenoids_off();
             stepper_off();
-            eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
             if (flush_ack_pending) {
                 flush_ack_pending = 0;
                 if (processed_block_bytes > 0) {
@@ -475,25 +590,26 @@ void process_punch(void) {
                     processed_block_bytes = 0;
                 }
                 g_binary_mode = 0;
-                save_job_meta_to_eeprom();
                 uart_send('A');
             } else if (cli_punch_active) {
                 cli_punch_active = 0;
                 stat_blocks++;
-                save_job_meta_to_eeprom();
                 uart_puts("+OK,PUNCH_TAMAMLANDI,SATIR=");
                 uart_put_u16(cli_punch_done);
                 uart_puts(",TOPLAM=");
                 uart_put_u16(stat_bytes);
                 uart_crlf();
             }
-            current_state = STATE_IDLE;
+            g_ckpt.row_stage = ROW_STAGE_NONE;
+            g_ckpt.rem_mask  = 0;
+            g_ckpt.step_rem  = 0;
+            current_state    = STATE_IDLE;
+            sync_ckpt_struct();
             save_pointers();
             oled_mark_dirty(OLED_DIRTY_STATUS);
         }
     } else if (punch_substate == 1) {
-        // Maskeyi HENUZ silmeden siradaki tek biti bul ve atesle!
-        // (Boylece 45 ms darbe tamamlanmadan reset gelirse o delik atlanmaz!)
+        // Maskeden siradaki tek biti sec; darbe TAMAMLANANA kadar maskeden silme!
         unsigned int8 b;
         int1 found = 0;
 
@@ -518,51 +634,65 @@ void process_punch(void) {
             TMR2IE = 1;
             punch_substate = 2;
         } else {
-            if (raw_punch_active) {
-                stepper_start_steps(g_cfg.steps_per_pitch, +1);
-            } else {
-                start_tracked_pitch_advance();
+            if (!raw_punch_active) {
+                g_ckpt.row_stage  = ROW_STAGE_STEPPER;
+                g_ckpt.rem_mask   = 0;
+                g_ckpt.step_rem   = g_cfg.steps_per_pitch;
+                g_ckpt.step_phase = stepper_get_phase();
+                save_row_progress_eeprom();
             }
+            last_ee_step_ckpt = g_cfg.steps_per_pitch;
+            stepper_start_steps(g_cfg.steps_per_pitch, +1);
             punch_substate = 4;
         }
     } else if (punch_substate == 2) {
+        // Solenoid darbesi tam suresini doldurdugunda biti maskeden dus ve kaydet!
         if (g_sol_fire_ms == 0) {
-            // 45 ms vurus TAMAMLANDI -> simdi biti maskeden dus ve 25 ms bekleme icinde EEPROM'a kaydet!
-            punch_rem_mask &= ~((unsigned int16)1 << active_sol_bit);
-            if (!raw_punch_active) {
-                eeprom_write_custom(EEPROM_ADDR_REM_MASK_L, (unsigned int8)(punch_rem_mask & 0xFF));
-                eeprom_write_custom(EEPROM_ADDR_REM_MASK_H, (unsigned int8)((punch_rem_mask >> 8) & 0x01));
-            }
             punch_last_tick = sys_millis();
-            punch_substate  = 3;
+            punch_rem_mask &= ~((unsigned int16)1 << active_sol_bit);
+
+            if (!raw_punch_active) {
+                g_ckpt.rem_mask = punch_rem_mask;
+                if (punch_rem_mask == 0) {
+                    // Bu satirin TUM delikleri delindi! Step baslamadan once EEPROM'a isle
+                    // ki reset/guc kesintisinde ASLA ayni satira ikinci kez bobin vurmasin!
+                    g_ckpt.row_stage = ROW_STAGE_STEPPER;
+                    g_ckpt.step_rem  = g_cfg.steps_per_pitch;
+                }
+                g_ckpt.step_phase = stepper_get_phase();
+                save_row_progress_eeprom(); // 25 ms yerlesme suresinin icinde ~4 ms'de tamamlanir
+            }
+
+            punch_substate = 3;
         }
     } else if (punch_substate == 3) {
         if ((sys_millis() - punch_last_tick) >= g_cfg.settle_ms) {
             if (punch_rem_mask != 0) {
                 punch_substate = 1;
             } else {
-                if (raw_punch_active) {
-                    stepper_start_steps(g_cfg.steps_per_pitch, +1);
-                } else {
-                    start_tracked_pitch_advance();
-                }
+                last_ee_step_ckpt = g_cfg.steps_per_pitch;
+                stepper_start_steps(g_cfg.steps_per_pitch, +1);
                 punch_substate = 4;
             }
         }
     } else if (punch_substate == 4) {
         unsigned int16 rem = stepper_get_remaining();
 
-        if (rem > 0) {
-            // Step motor ilerlerken her 12 yarim-adimda (~0.09 mm) tek baytlik atomik checkpoint guncelle!
-            // (GIE acik kaldigi icin Timer2 ISR step darbesinde sifir titreme olur!)
-            if (!raw_punch_active) {
-                unsigned int8 cur_rem4 = (unsigned int8)((rem + 2) >> 2);
-                if ((cur_rem4 > 0) && (last_saved_rem4 > cur_rem4) && ((last_saved_rem4 - cur_rem4) >= 3)) {
-                    last_saved_rem4 = cur_rem4;
-                    eeprom_write_custom(EEPROM_ADDR_STEP_RING + active_step_slot, cur_rem4);
-                }
+        // Canli yarim-adim ilerlemesini her dongude No-Init SRAM'a yaz (MCLR'de 1 adim hassasiyeti!)
+        if (!raw_punch_active) {
+            g_ckpt.step_rem   = rem;
+            g_ckpt.step_phase = stepper_get_phase();
+            ram_ckpt_sync();
+
+            // Ani 0V kablo cekilmesine karsi her 64 adimda bir EEPROM'u da guncelle (GIE=1, sifir takilma)
+            if ((last_ee_step_ckpt > rem) && ((last_ee_step_ckpt - rem) >= STEP_EE_CKPT_DELTA)) {
+                last_ee_step_ckpt = rem;
+                save_row_progress_eeprom();
             }
-        } else {
+        }
+
+        if (rem == 0) {
+            unsigned int8 code5;
             stepper_off();
 
             if (raw_punch_active) {
@@ -570,8 +700,8 @@ void process_punch(void) {
                                      ? current_punch_data : '*';
                 raw_punch_active = 0;
                 stat_bytes++;
+                save_counters_and_figs();
                 oled_push_raw_byte(current_punch_data, disp);
-                eeprom_save_stats();
                 uart_puts("+OK,PUNCHRAW_TAMAMLANDI,HEX=0x");
                 uart_put_hex8(current_punch_data);
                 uart_puts(",BIN=");
@@ -583,7 +713,14 @@ void process_punch(void) {
                 return;
             }
 
-            // Satir %100 tamamlandi: Processed=1 isaretle, kuyruk kuyrugunu ve kalici B: sayacini hemen kaydet!
+            // Kagida fiziksel olarak basilan son Baudot LTRS/FIGS modunu guncelle
+            code5 = current_punch_data & 0x1F;
+            if (code5 == 27) {
+                g_tape_head_figs = 1;
+            } else if (code5 == 31) {
+                g_tape_head_figs = 0;
+            }
+
             current_punch_data |= (1 << 5);
             eeprom_write_custom(eeprom_tail, current_punch_data);
 
@@ -594,14 +731,8 @@ void process_punch(void) {
             oled_push_tape_byte(current_punch_data);
 
             if (cli_punch_active) {
-                unsigned int8 dec_ch = decode_ita2_stream(current_punch_data & 0x1F, &cli_punch_figs);
+                unsigned int8 dec_ch = decode_ita2_stream(code5, &cli_punch_figs);
                 cli_punch_done++;
-                eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-                eeprom_write_custom(EEPROM_ADDR_TAIL_L, (unsigned int8)(eeprom_tail & 0xFF));
-                eeprom_write_custom(EEPROM_ADDR_TAIL_H, (unsigned int8)((eeprom_tail >> 8) & 0xFF));
-                save_job_meta_to_eeprom();
-                eeprom_save_stats();
-
                 if (g_cfg.verbose_cli) {
                     uart_puts("[PUNCH ");
                     uart_put_u16(cli_punch_done);
@@ -618,20 +749,22 @@ void process_punch(void) {
             } else {
                 processed_block_bytes++;
                 if (processed_block_bytes >= TAPE_BLOCK_SIZE) {
+                    uart_send('A');
                     stat_blocks++;
                     processed_block_bytes = 0;
-                    eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-                    save_job_meta_to_eeprom();
-                    save_pointers();
-                    uart_send('A');
-                } else {
-                    eeprom_write_custom(EEPROM_ADDR_ROW_STAGE, ROW_STAGE_NONE);
-                    eeprom_write_custom(EEPROM_ADDR_TAIL_L, (unsigned int8)(eeprom_tail & 0xFF));
-                    eeprom_write_custom(EEPROM_ADDR_TAIL_H, (unsigned int8)((eeprom_tail >> 8) & 0xFF));
-                    save_job_meta_to_eeprom();
-                    eeprom_save_stats();
                 }
             }
+
+            // Tamamlanan satiri, kalici B sayacini, FIGS modunu ve yeni tail'i EEPROM'a muhurle
+            g_ckpt.row_stage = ROW_STAGE_NONE;
+            g_ckpt.rem_mask  = 0;
+            g_ckpt.step_rem  = 0;
+            sync_ckpt_struct();
+            eeprom_write_custom(EEPROM_ADDR_TAIL_L, (unsigned int8)(eeprom_tail & 0xFF));
+            eeprom_write_custom(EEPROM_ADDR_TAIL_H, (unsigned int8)((eeprom_tail >> 8) & 0xFF));
+            save_counters_and_figs();
+            save_row_progress_eeprom();
+            save_job_meta_eeprom();
 
             punch_substate = 0;
         }
@@ -673,6 +806,7 @@ void process_read(void) {
             }
             stat_bytes++;
             read_done_rows++;
+            ram_ckpt_sync();
             oled_push_tape_byte(sample);
             last_hole_odom = stepper_get_odometer();
             read_substate  = 0;
@@ -719,6 +853,7 @@ void process_rewind(void) {
     if (idx_now == 1 && last_index_ir == 0) {
         if (stat_bytes > 0) stat_bytes--;
         rewind_done_holes++;
+        ram_ckpt_sync();
         oled_mark_dirty(OLED_DIRTY_STATUS);
         last_hole_odom = stepper_get_odometer();
 

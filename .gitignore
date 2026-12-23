@@ -30,3 +30,6 @@ firmware/18F46K22.h
 *.swp
 *.bak
 *~
+
+# OTHERS
+*.pdf

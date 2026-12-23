@@ -1,0 +1,280 @@
+================================================================================
+ KOU MKT-308 - PIC18F46K22 DELIKLI SERIT ZIMBALAMA VE OKUMA MAKINESI (FW-3.0)
+ SISTEM AKIS DIYAGRAMI VE SONLU DURUM MAKINESI (FSM) DURUM GECIS DIYAGRAMI
+================================================================================
+ Tarih     : 2026
+ Denetleyici: PIC18F46K22 @ 64 MHz (16 MHz HFINTOSC + 4x PLL, CCS C PCH)
+ Icerik    :
+   1. Ana Program ve Bloklamayan Dongu Akis Diyagrami (ASCII)
+   2. Sonlu Durum Makinesi (FSM - 8 Durum) Gecis Diyagrami (ASCII)
+   3. Zimbalama (PUNCH) Tekil Solenoid & Kesinti Kurtarma Alt Akisi (ASCII)
+   4. Donanimsal Kesmeler (4x ISR) Akis Ozeti
+   5. Rapor Icin Hazir Mermaid Kodlari (SVG/PNG Cikti Almak Icin)
+================================================================================
+
+
+--------------------------------------------------------------------------------
+1. ANA PROGRAM VE BLOKLAMAYAN DONGU AKIS DIYAGRAMI
+--------------------------------------------------------------------------------
+
+                         +--------------------------+
+                         |        BASLAT / RESET    |
+                         +------------+-------------+
+                                      |
+                                      v
+                +-------------------------------------------+
+                |              system_init()                |
+                | - 64 MHz (HFINTOSC + 4x PLL), SWDTEN = 1  |
+                | - RCON (POR/BOR) Sicak/Soguk Reset Tespiti|
+                | - Tum LATx = 0 (Aktuatorler Guvenli OFF)  |
+                | - ANSELE = 0x02 (RE1/AN6 Analog, diger 0) |
+                | - ADC (AN6), Timer2 (1.000 ms), delay 40ms|
+                | - EEPROM Ayar Yukleme (Magic 0x5D + CRC)  |
+                | - UART (9600), I2C OLED (100kHz), HLVD    |
+                | - Kesmeleri Ac (TMR2, RDA, AD, HLVD, GIE) |
+                +---------------------+---------------------+
+                                      |
+                                      v
+                +-------------------------------------------+
+                |          load_state_and_sync()            |
+                | - MCLR Sicak Reset -> Bank-14 No-Init SRAM|
+                | - Guc Kesintisi    -> Dahili EEPROM Yedek |
+                | - B/K/E Sayaclari ve FIGS/LTRS Yukle      |
+                +---------------------+---------------------+
+                                      |
+                                      v
+                         /-------------------------\
+                        /  Yarim Kalan Is Var mi?   \---- HAYIR ---+
+                        \  (eeprom_head != tail)    /              |
+                         \-------------------------/               |
+                                      | EVET                       |
+                                      v                            |
+                +-------------------------------------------+      |
+                |       tape_restore_recovered_job()        |      |
+                | - Kalan solenoid maskesi / step adimi kur |      |
+                | - current_state = STATE_PUNCHING          |      |
+                +---------------------+---------------------+      |
+                                      |                            |
+                                      +<---------------------------+
+                                      |
+                                      v
+  +========================================================================+
+  |                  ANA GERCEK ZAMANLI DONGU  while(TRUE)                 |
+  |                (SIFIR BLOKLAYICI delay_ms / delay_us!)                 |
+  +========================================================================+
+  |                                                                        |
+  |  [1] process_hlvd_event()  --> ~3.6V guc dususu olduysa EEPROM yedekle |
+  |               |                                                        |
+  |               v                                                        |
+  |  [2] uart_service_flow()   --> RX tampon >= 100 ise XOFF, < 30 ise XON |
+  |               |                                                        |
+  |               v                                                        |
+  |  [3] process_adc_sensor()  --> 4 ms'de bir AN6 donusumu, 4-ornek       |
+  |               |                filtre + Schmitt histerezis (SPR 0/1)   |
+  |               v                                                        |
+  |  [4] process_hw_button()   --> RA2 (20 ms debounce):                   |
+  |               |                IDLE->1 pitch | AKTIF->PAUSE | PAUSE->  |
+  |               v                RESUME                                  |
+  |  [5] cli_task() &          --> ASCII CLI komutlari (3 ms sessizlik)    |
+  |      process_binary_cmds()     veya pc_to_tape.py tek-harf (p/r/w/s/c) |
+  |               |                                                        |
+  |               v                                                        |
+  |  [6] process_ram_to_eeprom() -> Binary akis baytlarini EEPROM'a yaz    |
+  |               |                                                        |
+  |               v                                                        |
+  |  [7] Uyku Kontrolu         --> SLEEP komutu veya 30 sn IDLE hareketsiz |
+  |               |                ise current_state = STATE_SLEEP         |
+  |               v                                                        |
+  |  [8] switch (current_state)                                            |
+  |      +-- STATE_PUNCHING  --> process_punch()   (Tekil bobin + 341 step)|
+  |      +-- STATE_READING   --> process_read()    (AN6 0->1 + PORTB oku)  |
+  |      +-- STATE_REWINDING --> process_rewind()  (Ters yon + AN6 say)    |
+  |      +-- STATE_MOVING    --> process_moving()  (STEP / PITCH hareketi) |
+  |      +-- STATE_SOLTEST   --> process_soltest() (1..9 sirali bobin test)|
+  |      +-- STATE_SLEEP     --> enter_sleep_mode()(CPU Idle + WDT_SW=0)   |
+  |      +-- STATE_PAUSED    --> Bekle (bobinler/motor OFF, kuyruk sakli)  |
+  |      +-- STATE_IDLE      --> Bekle                                     |
+  |               |                                                        |
+  |               v                                                        |
+  |  [9] process_oled()        --> Bloklamayan dilimli I2C SSD1306 akisi   |
+  |               |                (Akan 9 kanalli serit + durum cubugu)   |
+  |               v                                                        |
+  | [10] clear_wdt_custom()    --> 2.048 sn Watchdog YALNIZCA burada besle |
+  |               |                                                        |
+  +===============+================> (while(TRUE) basina don) <============+
+
+
+--------------------------------------------------------------------------------
+2. SONLU DURUM MAKINESI (FSM - 8 DURUM) GECIS DIYAGRAMI
+--------------------------------------------------------------------------------
+
+                     +------------------------------------+
+                     |        STATE_SLEEP (Mod: SLP)      |
+                     |  OLED OFF, SWDTEN=0, IDLEN=1       |
+                     |  Yalnizca UART RX (RC1IF) uyandirir|
+                     +---------+----------------+---------+
+                               ^                |
+           SLEEP komutu veya   |                | Herhangi bir UART komutu
+           30 sn hareketsizlik |                | (Ilk bayt kaybolmaz!)
+                               |                v
+  +----------------------------+----------------+----------------------------+
+  |                       STATE_IDLE (Mod: IDLE)                             |
+  |                 Tum solenoidler ve step bobinleri KAPALI                 |
+  +----+-----------+-----------+-----------+-----------+---------------------+
+       |           |           |           |           |
+   PUNCH/      READ [N]     REWIND      STEP/PITCH   SOL/SOLTEST
+   PUNCHRAW     veya 'r'    veya 'w'     veya RA2
+       |           |           |           |           |
+       v           v           v           v           v
+  +---------+ +---------+ +---------+ +---------+ +---------+
+  |  STATE  | |  STATE  | |  STATE  | |  STATE  | |  STATE  |
+  | PUNCHING| | READING | |REWINDING| | MOVING  | | SOLTEST |
+  | (PNCH)  | | (READ)  | | (RWND)  | | (MOVE)  | | (TEST)  |
+  +----+----+ +----+----+ +----+----+ +----+----+ +----+----+
+       |           |           |           |           |
+       +-----------+-----+-----+-----------+-----------+
+                         |                             |
+             PAUSE komutu|   ^ RESUME komutu           | Is tamamlandi
+             veya RA2 btn|   | veya RA2 btn            | veya STOP/ABORT
+                         v   |                         |
+                 +-------+---+-------+                 |
+                 |   STATE_PAUSED    |---- STOP ------>+--> STATE_IDLE
+                 |    (Mod: PAUS)    |
+                 | Bobin/Motor OFF   |
+                 | Kalan adim/maske  |
+                 | RAM+EEPROM sakli  |
+                 +-------------------+
+
+
+--------------------------------------------------------------------------------
+3. ZIMBALAMA (STATE_PUNCHING) TEKIL SOLENOID & KESINTI KURTARMA ALT AKISI
+--------------------------------------------------------------------------------
+
+  [Substate 0: Satir Hazirlama]
+    - EEPROM kuyrugundan sonraki 8-bit veri baytini oku (eeprom_tail)
+    - 9-bit bobin maskesi olustur: punch_rem_mask = veri_8bit | 0x0100 (Sprocket)
+    - ROW_STAGE_SOLENOIDS olarak EEPROM + No-Init SRAM'a yaz
+                |
+                v
+  [Substate 1: Siradaki Tek Bobini Sec (<= 1.0 A Koruma)]
+    - punch_rem_mask icindeki ilk '1' bitini bul (0..7=RD0..RD7, 8=RE0)
+    - Yalnizca O TEK solenoidi ac, g_sol_fire_ms = pulse_ms (45 ms) kur
+    - (Bit yoksa Substate 4'e gec)
+                |
+                v
+  [Substate 2: Darbe Bekleme (Timer2 ISR 45 ms sonunda bobini kapatir)]
+    - g_sol_fire_ms == 0 olunca o biti maskeden dus
+    - Kalan maskeyi EEPROM'a kaydet (Ayni bobin kesintide bir daha vurulmaz!)
+    - Maske == 0 ise ROW_STAGE_STEPPER + steps_per_pitch (341) kaydet
+                |
+                v
+  [Substate 3: Mekanik Geri Cekilme / Soguma (25 ms)]
+    - settle_ms (25 ms) dolunca:
+      * Maskede baska '1' biti varsa --> Substate 1'e don (Siradaki tek bobin)
+      * Tum bobinler bittiyse        --> Step motoru 341 yarim-adim baslat
+                                         --> Substate 4'e gec
+                |
+                v
+  [Substate 4: Kagit Ilerletme (2.54 mm = 341 Yarim-Adim)]
+    - Her ana dongude kalan adim No-Init SRAM'a yazilir (MCLR'de 1 adim hass.)
+    - Her 64 yarim-adimda bir EEPROM guncellenir (Ani 0V kablo cekme korumasi)
+    - Kalan adim == 0 olunca:
+      * eeprom_tail ilerlet, stat_bytes (B) artir, LTRS/FIGS guncelle
+      * OLED akan serit tamponuna satiri ekle, UART satir raporu bas
+      * ROW_STAGE_NONE + yeni tail + B sayacini EEPROM'a muhurle
+      * Kuyruk bos ise STATE_IDLE, degilse Substate 0'a don
+
+
+--------------------------------------------------------------------------------
+4. DONANIMSAL KESMELER (4x ISR) AKIS OZETI
+--------------------------------------------------------------------------------
+
+  (1) #INT_TIMER2  [Periyot: Tam 1.0000 ms | 64 MHz, Pre=16, PR2=249, Post=4]
+      - RA1 = 1 (ISR sure olcum baslangici)
+      - RA0 = !RA0 (500.0 Hz osiloskop zaman tabani cikisi)
+      - system_tick++ (32-bit ms saati) & g_uptime_sec++
+      - Solenoid sayaci (g_sol_fire_ms > 0) azalt; 0 olunca LATD=0, RE0=0
+      - Rampali 8-faz yarim-adim step motor surusu (RC0, RC1, RC2, RC5)
+      - RA2 fiziksel buton 20 ms titreme onleme (debounce)
+      - RA1 = 0 (ISR sure olcum bitisi, ~4-6 us)
+
+  (2) #INT_RDA     [EUSART1 RX @ 9600 8N1 | RC7/Pin 26]
+      - OERR1/FERR1 hatasini temizle, gelen bayti RCREG1'den oku
+      - g_last_rx_tick guncelle, rx_buffer[128] dairesel tampona yaz
+      - Binary modda Bit5=1 kontrol baytini (p/r/w/s/c/f) aninda ayir
+      - Tampon >= 100 bayt olursa XOFF istegi kaldir
+
+  (3) #INT_AD      [10-Bit ADC Donusum Sonu | RE1/AN6 Pin 9]
+      - ADIF = 0
+      - g_adc_isr_val = ((ADRESH & 0x03) << 8) | ADRESL
+      - g_adc_sample_rdy = 1 (Filtre ve histerezis ana dongude islenir)
+
+  (4) #INT_HLVD    [Ani Besleme Gerilimi Dususu | ~3.6 V]
+      - HLVDIF = 0, HLVDIE = 0
+      - Tum solenoidleri (LATD=0, RE0=0) ve step bobinlerini ANINDA kapat
+      - Kalan step adimi + fazi anlik yakala, g_power_fail_evt = 1 yap
+        (EEPROM kaydi ana dongudeki process_hlvd_event() icinde yapilir)
+
+
+--------------------------------------------------------------------------------
+5. RAPOR ICIN HAZIR MERMAID KODLARI (https://mermaid.live -> SVG/PNG Cikti)
+--------------------------------------------------------------------------------
+
+### 5.1 Ana Akis Diyagrami (Mermaid Flowchart)
+
+```mermaid
+flowchart TD
+    START([Baslat / Reset]) --> INIT["system_init()\n64 MHz PLL, SWDTEN=1, RCON, ADC, Timer2 1ms\nEEPROM Ayar Yukle, UART 9600, OLED I2C, HLVD"]
+    INIT --> RECOV["load_state_and_sync()\nNo-Init SRAM / EEPROM Kurtarma Kontrolu"]
+    RECOV --> CHK{Yarim Kalan\nIs Var mi?}
+    CHK -- Evet --> RESTORE["tape_restore_recovered_job()\nKalan Bobin / Adimdan Devam\nSTATE_PUNCHING"]
+    CHK -- Hayir --> LOOP
+    RESTORE --> LOOP
+
+    subgraph MAIN["Ana Gercek Zamanli Dongu - while(TRUE) (Sifir delay_ms)"]
+        LOOP["1. process_hlvd_event()\n2. uart_service_flow() (XON/XOFF)\n3. process_adc_sensor() (AN6 4-ornek + Schmitt)\n4. process_hw_button() (RA2 20 ms Debounce)\n5. cli_task() & process_binary_commands()\n6. process_ram_to_eeprom()"]
+        LOOP --> SLPC{SLEEP Komutu\nveya 30 sn IDLE?}
+        SLPC -- Evet --> GOSLP["current_state = STATE_SLEEP"]
+        SLPC -- Hayir --> FSM
+        GOSLP --> FSM["switch (current_state)"]
+        FSM --> OLED["process_oled()\nDilimli SSD1306 I2C Guncelleme"]
+        OLED --> WDT["clear_wdt_custom()\n2.048 sn Watchdog Besleme"]
+    end
+    WDT --> LOOP
+```
+
+### 5.2 FSM Durum Gecis Diyagrami (Mermaid State Diagram)
+
+```mermaid
+stateDiagram-v2
+    [*] --> STATE_IDLE : Reset / Kurulum
+    [*] --> STATE_PUNCHING : Kesinti Kurtarma (EEPROM/SRAM)
+
+    STATE_IDLE --> STATE_PUNCHING : PUNCH / PUNCHRAW / 'p'
+    STATE_IDLE --> STATE_READING : READ [N] / 'r'
+    STATE_IDLE --> STATE_REWINDING : REWIND [N] / 'w'
+    STATE_IDLE --> STATE_MOVING : STEP / PITCH / RA2 Buton
+    STATE_IDLE --> STATE_SOLTEST : SOL / SOLTEST
+    STATE_IDLE --> STATE_SLEEP : SLEEP veya 30 sn IDLE
+
+    STATE_SLEEP --> STATE_IDLE : UART RX (RC1IF) Ilk Komut Kayipsiz
+
+    STATE_PUNCHING --> STATE_PAUSED : PAUSE / RA2 Buton
+    STATE_READING --> STATE_PAUSED : PAUSE / RA2 Buton
+    STATE_REWINDING --> STATE_PAUSED : PAUSE / RA2 Buton
+    STATE_MOVING --> STATE_PAUSED : PAUSE / RA2 Buton
+    STATE_SOLTEST --> STATE_PAUSED : PAUSE / RA2 Buton
+
+    STATE_PAUSED --> STATE_PUNCHING : RESUME / RA2 Buton
+    STATE_PAUSED --> STATE_READING : RESUME / RA2 Buton
+    STATE_PAUSED --> STATE_REWINDING : RESUME / RA2 Buton
+    STATE_PAUSED --> STATE_MOVING : RESUME / RA2 Buton
+    STATE_PAUSED --> STATE_SOLTEST : RESUME / RA2 Buton
+    STATE_PAUSED --> STATE_IDLE : STOP / ABORT
+
+    STATE_PUNCHING --> STATE_IDLE : Is Bitti / STOP
+    STATE_READING --> STATE_IDLE : Hedef veya Serit Sonu / STOP
+    STATE_REWINDING --> STATE_IDLE : Hedef veya Serit Basi / STOP
+    STATE_MOVING --> STATE_IDLE : Adim Bitti / STOP
+    STATE_SOLTEST --> STATE_IDLE : Test Bitti / STOP
+```

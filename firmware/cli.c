@@ -122,11 +122,11 @@ static unsigned int8 build_ita2_frame(unsigned int8 code5, int1 sync_bit) {
     return frame;                   // Bit 5: Processed = 0 (delinirken 1 olur)
 }
 
-static unsigned int8 encode_text_to_frames(char *txt, unsigned int8 *out_frames, unsigned int8 max_frames) {
+static unsigned int8 encode_text_to_frames(char *txt, unsigned int8 *out_frames, unsigned int8 max_frames, int1 start_in_figs) {
     unsigned int8 i = 0;
     unsigned int8 k;
     unsigned int8 cnt = 0;
-    int1 cur_figs = 0;
+    int1 cur_figs = start_in_figs;
 
     while (txt[i] != '\0') {
         unsigned int8 ch = (unsigned int8)txt[i];
@@ -199,6 +199,7 @@ static void print_state_name(SystemState st) {
         case STATE_SLEEP:     uart_puts("SLEEP"); break;
         case STATE_MOVING:    uart_puts("MOVE"); break;
         case STATE_SOLTEST:   uart_puts("SOLTEST"); break;
+        case STATE_PAUSED:    uart_puts("PAUSED"); break;
         default:              uart_puts("IDLE"); break;
     }
 }
@@ -259,6 +260,8 @@ static void cli_print_status(void) {
     uart_put_u16(stat_bytes);
     uart_puts(",ERR=");
     uart_put_u16(stat_errors);
+    uart_puts(",MODE5=");
+    uart_puts(g_tape_head_figs ? "FIGS" : "LTRS");
     uart_puts(",OLED=");
     uart_send(g_oled_online ? '1' : '0');
     uart_puts(",UP=");
@@ -268,7 +271,8 @@ static void cli_print_status(void) {
 
 static void cli_print_help(void) {
     uart_puts("KOMUTLAR (Docklight CR/LF/CRLF ve Serial Monitor uyumlu):\r\n");
-    uart_puts("  *IDN? | HELP | STATUS | READNOW | CSV <0..200> | CLEAR | STOP | SLEEP\r\n");
+    uart_puts("  *IDN? | HELP | STATUS | READNOW | CSV <0..200> | CLEAR\r\n");
+    uart_puts("  PAUSE | RESUME | STOP | SLEEP\r\n");
     uart_puts("  PUNCH <METIN>      : Metni ITA2 Baudot+Parite kodlayip tek tek deler (dolgusuz)\r\n");
     uart_puts("  PUNCHRAW <0..255>  : Tek satir 8-bit ham delik deseni + sprocket deler\r\n");
     uart_puts("  READ [1..255]      : Optik okuma (parametresiz: serit sonuna dek, N: N satir)\r\n");
@@ -278,7 +282,7 @@ static void cli_print_help(void) {
     uart_puts("  SOL <1..9>         : Tekil solenoid vurusu (1..8=RD0..7, 9=RE0 Sprocket)\r\n");
     uart_puts("  SOLTEST            : 1'den 9'a tum solenoidleri sirayla tek tek test eder\r\n");
     uart_puts("  SET STEPS <50..1000> | SET SPEED <2..20>   | SET PULSE <10..200>\r\n");
-    uart_puts("  SET SETTLE <10..200> | SET THRESH <100..950> | SET SLEEP <0..240>\r\n");
+    uart_puts("  SET SETTLE <10..200> | SET THRESH <100..1015> | SET SLEEP <0..240>\r\n");
     uart_puts("  SET DIR <0|1> | SET INV <0|1> (1=LOW_DELIK) | SET FLIP <0|1> | SET VERBOSE <0|1>\r\n");
     uart_puts("  SAVE | LOAD | FACTORY  (pc_to_tape.py tek-harf p/r/w/s/c/f otomatik calisir)\r\n");
 }
@@ -316,13 +320,32 @@ static void cli_execute_line(char *raw_line) {
         cli_print_help();
     } else if (str_eq(upper, "STATUS")) {
         cli_print_status();
+    } else if (str_eq(upper, "PAUSE")) {
+        if (current_state == STATE_PAUSED) {
+            uart_puts("+OK,ZATEN_DURAKLATILMIS\r\n");
+        } else if (tape_pause_job()) {
+            uart_puts("+OK,DURAKLATILDI,ONCEKI_MOD=");
+            print_state_name(tape_get_paused_prev_state());
+            uart_crlf();
+        } else {
+            uart_puts("!ERR,DURAKLATILACAK_AKTIF_IS_YOK\r\n");
+        }
+    } else if (str_eq(upper, "RESUME")) {
+        if (tape_resume_job()) {
+            uart_puts("+OK,DEVAM_EDIYOR,MOD=");
+            print_state_name(current_state);
+            uart_crlf();
+        } else {
+            uart_puts("!ERR,SISTEM_DURAKLATILMIS_DEGIL\r\n");
+        }
     } else if (str_eq(upper, "STOP") || str_eq(upper, "ABORT") || str_eq(upper, "S")) {
         csv_rem_rows = 0;
         stop_all_operations(1);
         uart_puts("+OK,DURDURULDU_VE_KUYRUK_TEMIZLENDI\r\n");
     } else if (str_eq(upper, "CLEAR") || str_eq(upper, "C")) {
         oled_clear_log();
-        uart_puts("+OK,EKRAN_VE_SAYACLAR_SIFIRLANDI\r\n");
+        save_counters_and_figs();
+        uart_puts("+OK,EKRAN_VE_SAYACLAR_SIFIRLANDI (Mod=LTRS)\r\n");
     } else if (str_eq(upper, "READNOW")) {
         unsigned int8 d8 = read_ir_data();
         uart_puts("[READNOW] D7..D0=");
@@ -360,12 +383,14 @@ static void cli_execute_line(char *raw_line) {
             uart_puts("!ERR,SISTEM_MESGUL (Once STOP gonderin)\r\n");
             return;
         }
-        cnt = encode_text_to_frames(&raw_line[start + 6], frames, 64);
+        // Kagittaki son fiziksel Baudot modundan (g_tape_head_figs: 0=LTRS, 1=FIGS) basla!
+        // Boylece sayi sonrasi harf geldiginde otomatik SHIFT_LTRS ('^', 31) basilir.
+        cnt = encode_text_to_frames(&raw_line[start + 6], frames, 64, g_tape_head_figs ? 1 : 0);
         if (cnt == 0) {
             uart_puts("!ERR,GECERSIZ_VEYA_COK_UZUN_METIN (Max 64 Baudot cerceve)\r\n");
             return;
         }
-        if ((eeprom_queue_count() + cnt) >= 930) {
+        if ((eeprom_queue_count() + cnt) >= 950) {
             uart_puts("!ERR,EEPROM_KUYRUGU_DOLU\r\n");
             return;
         }
@@ -530,7 +555,7 @@ static void cli_execute_line(char *raw_line) {
             uart_put_u16(g_cfg.adc_thresh);
             uart_puts(" (Kalici icin SAVE)\r\n");
         } else {
-            uart_puts("!ERR,THRESH_ARALIK_DISI (100..950)\r\n");
+            uart_puts("!ERR,THRESH_ARALIK_DISI (100..1015)\r\n");
         }
     } else if (str_starts(upper, "SET DIR ")) {
         if (parse_s32_checked(&upper[8], 0, 1, &val)) {
@@ -600,7 +625,7 @@ static void cli_execute_line(char *raw_line) {
     } else if (str_eq(upper, "SLEEP")) {
         if (current_state == STATE_IDLE) {
             csv_rem_rows = 0;
-            uart_puts("[SLEEP] Uyku moduna geciliyor (Uyanmak icin bir karakter gonderin)...\r\n");
+            uart_puts("[SLEEP] Uyku moduna geciliyor (UART komutu gelince uyanir)...\r\n");
             request_immediate_sleep();
         } else {
             uart_puts("!ERR,SLEEP_ICIN_ONCE_STOP_GONDERIN\r\n");

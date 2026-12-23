@@ -32,10 +32,11 @@
 #define MAX_STEPS_PER_PITCH     1000
 
 // RE1 / AN6 (Pin 9) 10-Bit ADC Optik Sprocket Esik ve Schmitt Histerezis
-#define DEF_ADC_THRESH          450
+// PCB Kalibrasyonu: < 990 = Delik VAR (SPR=1), > 1000 = Delik YOK (SPR=0)
+#define DEF_ADC_THRESH          995
 #define MIN_ADC_THRESH          100
-#define MAX_ADC_THRESH          950
-#define ADC_HYSTERESIS          35
+#define MAX_ADC_THRESH          1015
+#define ADC_HYSTERESIS          5
 
 // UART Dairesel Tampon (2'nin kuvveti) ve Yazilimsal Akis Kontrolu
 #define RX_BUFFER_SIZE          128
@@ -55,25 +56,21 @@
 
 // ============================================================================
 // DAHILI 1 KB EEPROM BELLEK HARITASI (0x000 - 0x3FF)
-//   0x000..0x005 : Kuyruk isaretcileri ve sistem durumu
-//   0x006..0x010 : CRC korumali kalibrasyon ayarlari
-//   0x011..0x019 : Kalici OLED sayaclari (B, K, E) ve serit gecmisi sayaci
-//   0x01A..0x027 : Reset/Guc kesintisi alt-adim kurtarma blogu (Solenoid maskesi + Step adimi)
-//   0x030..0x3FF : 944 baytlik dairesel serit veri kuyrugu
 // ============================================================================
 #define TAPE_BLOCK_SIZE         32
 
+// 1) Kuyruk Isaretcileri ve Durum (0x000 - 0x005)
 #define EEPROM_ADDR_STATE       0x000
 #define EEPROM_ADDR_HEAD_L      0x001
 #define EEPROM_ADDR_HEAD_H      0x002
 #define EEPROM_ADDR_TAIL_L      0x003
 #define EEPROM_ADDR_TAIL_H      0x004
 #define EEPROM_ADDR_MAGIC       0x005
-#define EEPROM_MAGIC_VAL        0xA7
+#define EEPROM_MAGIC_VAL        0xA8
 
-// Canli Kalibrasyon Ayarlari EEPROM Blogu (0x006 - 0x010)
+// 2) Canli Kalibrasyon Ayarlari Blogu (0x006 - 0x010, XOR CRC Korumali)
 #define EEPROM_ADDR_CFG_MAGIC   0x006
-#define EEPROM_CFG_MAGIC_VAL    0x5C
+#define EEPROM_CFG_MAGIC_VAL    0x5D
 #define EEPROM_ADDR_STEP_MS     0x007
 #define EEPROM_ADDR_PULSE_MS    0x008
 #define EEPROM_ADDR_SETTLE_MS   0x009
@@ -81,36 +78,41 @@
 #define EEPROM_ADDR_STEPS_H     0x00B
 #define EEPROM_ADDR_THRESH_L    0x00C
 #define EEPROM_ADDR_THRESH_H    0x00D
-#define EEPROM_ADDR_FLAGS       0x00E
+#define EEPROM_ADDR_FLAGS       0x00E   // Bit0:dir_inv, Bit1:ir_high, Bit2:flip180, Bit3:verbose
 #define EEPROM_ADDR_SLEEP_SEC   0x00F
 #define EEPROM_ADDR_CFG_CRC     0x010
 
-// Kalici Sayaclar (Reset sonrasi B:, K:, E: ve OLED seridi korunur; CLEAR sifirlar)
+// 3) Kalici OLED Sayaclari (B, K, E) ve Baudot LTRS/FIGS Durumu (0x011 - 0x017)
 #define EEPROM_ADDR_BYTES_L     0x011
 #define EEPROM_ADDR_BYTES_H     0x012
 #define EEPROM_ADDR_BLOCKS_L    0x013
 #define EEPROM_ADDR_BLOCKS_H    0x014
 #define EEPROM_ADDR_ERRORS_L    0x015
 #define EEPROM_ADDR_ERRORS_H    0x016
-#define EEPROM_ADDR_HIST_CNT    0x017   // OLED serit gecmisi geri yukleme adedi (0..16)
-#define EEPROM_ADDR_JOB_META    0x018   // Bit0:cli_active, Bit1:cli_figs, Bit2..6:blk_bytes(0..31)
+#define EEPROM_ADDR_TAPE_FIGS   0x017   // 0 = LTRS (Harf), 1 = FIGS (Sayi/Sembol)
 
-// Alt-Adim (Mid-Row) Kesintisiz Kurtarma Yazmaclari
-#define ROW_STAGE_NONE          0       // Yeni satir baslangici
-#define ROW_STAGE_SOLENOIDS     1       // Tekil solenoid delme asamasinda (rem_mask aktif)
-#define ROW_STAGE_STEPPING      2       // Delikler bitti, step motor 1 satir (341 adim) ilerliyor
+// 4) Satir-Ici (Alt-Bobin & Alt-Adim) Kesinti Kurtarma Blogu (0x018 - 0x023)
+#define EEPROM_ADDR_ROW_STAGE   0x018   // 0=Baslamadi, 1=BobinVuruyor, 2=StepIlerliyor
+#define EEPROM_ADDR_REM_MASK_L  0x019
+#define EEPROM_ADDR_REM_MASK_H  0x01A
+#define EEPROM_ADDR_STEP_REM_L  0x01B
+#define EEPROM_ADDR_STEP_REM_H  0x01C
+#define EEPROM_ADDR_STEP_PHASE  0x01D   // 0..7 yarim-adim motor fazi
+#define EEPROM_ADDR_JOB_FLAGS   0x01E   // Bit0:cli_active, Bit1:binary_mode, Bit2:flush_pend
+#define EEPROM_ADDR_CLI_DONE_L  0x01F
+#define EEPROM_ADDR_CLI_DONE_H  0x020
+#define EEPROM_ADDR_CLI_TOT_L   0x021
+#define EEPROM_ADDR_CLI_TOT_H   0x022
+#define EEPROM_ADDR_PROC_BLK    0x023
 
-#define EEPROM_ADDR_ROW_STAGE   0x01A   // 0=Yok, 1=Solenoid, 2=Step ilerleme
-#define EEPROM_ADDR_REM_MASK_L  0x01B   // Kalan delik maskesi alt 8-bit (RD0..7)
-#define EEPROM_ADDR_REM_MASK_H  0x01C   // Kalan delik maskesi ust bit (Bit0 = RE0 Sprocket)
-#define EEPROM_ADDR_STEP_META   0x01D   // Ust 4-bit: ring slot (0..7), Alt 3-bit: hedef bitis fazi (0..7)
-#define EEPROM_ADDR_CLI_DONE    0x01E   // CLI PUNCH tamamlanan satir sayisi
-#define EEPROM_ADDR_CLI_TOTAL   0x01F   // CLI PUNCH toplam satir sayisi
-#define EEPROM_ADDR_STEP_RING   0x020   // 0x020..0x027 (8-hucre asinma dengeli kalan_adim/4 halkasi)
-
-// Dairesel Serit Veri Kuyrugu (0x030 - 0x3FF = 944 Bayt)
+// 5) Dairesel Serit Veri Kuyrugu (0x030 - 0x3FF = 976 Bayt = 30 Tam Blok)
 #define EEPROM_DATA_START       0x030
 #define EEPROM_DATA_END         0x3FF
+
+// Satir-Ici Asama Kodlari
+#define ROW_STAGE_NONE          0
+#define ROW_STAGE_SOLENOIDS     1
+#define ROW_STAGE_STEPPER       2
 
 // ============================================================================
 // SISTEM DURUM TIPLERI, CALISMA ZAMANI AYAR YAPISI VE PROTOTIPLER
@@ -122,7 +124,8 @@ typedef enum {
     STATE_REWINDING = 3,
     STATE_SLEEP     = 4,
     STATE_MOVING    = 5,
-    STATE_SOLTEST   = 6
+    STATE_SOLTEST   = 6,
+    STATE_PAUSED    = 7
 } SystemState;
 
 typedef struct {
@@ -143,12 +146,16 @@ extern volatile SystemState    current_state;
 extern volatile unsigned int32 system_tick;
 extern volatile unsigned int32 g_last_rx_tick;
 extern volatile unsigned int16 g_sol_fire_ms;
+extern volatile unsigned int16 g_step_remaining;
+extern volatile unsigned int8  g_step_phase;
 extern volatile int1           g_power_fail_evt;
 extern volatile int1           g_binary_mode;
+extern volatile int1           g_warm_reset;
 
 extern unsigned int16 stat_blocks;
 extern unsigned int16 stat_bytes;
 extern unsigned int16 stat_errors;
+extern unsigned int8  g_tape_head_figs; // Kagida fiziksel basilan son Baudot modu (0=LTRS, 1=FIGS)
 
 // Cekirdek Yardimci Fonksiyonlar
 void clear_wdt_custom(void);
@@ -165,10 +172,10 @@ unsigned int8 check_even_parity(unsigned int8 frame);
 
 // ISR Tabanli Yarim-Adim Step Motor Arayuzu
 void stepper_start_steps(unsigned int16 steps, signed int8 dir);
-void stepper_resume_steps(unsigned int16 rem_steps, signed int8 dir, unsigned int8 start_phase);
 void stepper_keep_moving(signed int8 dir);
 unsigned int16 stepper_get_remaining(void);
-unsigned int16 stepper_get_odometer(void);
 unsigned int8 stepper_get_phase(void);
+void stepper_set_phase(unsigned int8 phase);
+unsigned int16 stepper_get_odometer(void);
 
 #endif // CONFIG_H

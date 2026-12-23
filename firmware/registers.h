@@ -6,10 +6,16 @@
 // Basili PCB (main_mkt308_papertape) Pin Haritasi ve 64 MHz Saat ile %100 Uyumlu
 // ============================================================================
 
-// Osilator ve 4x PLL Kontrolu (16 MHz HFINTOSC x 4 = 64 MHz)
+// Osilator, Reset Durumu (RCON) ve 4x PLL Kontrolu (16 MHz HFINTOSC x 4 = 64 MHz)
 #byte OSCTUNE         = 0xF9B
 #bit  PLLEN_BIT       = OSCTUNE.6
+#byte RCON            = 0xFD0
+#bit  BOR_BIT         = RCON.0
+#bit  POR_BIT         = RCON.1
+#byte WDTCON          = 0xFD1
+#bit  SWDTEN          = WDTCON.0
 #byte OSCCON          = 0xFD3
+#bit  IDLEN_BIT       = OSCCON.7
 
 // Bank 15 Analog/Dijital Pin Secimi (0 = Dijital, 1 = Analog)
 #byte ANSELA          = 0xF38
